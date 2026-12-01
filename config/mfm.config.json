@@ -3,8 +3,13 @@
     "bin": "claude",
     "model": "sonnet",
     "effort": "medium",
-    "timeoutSec": 600,
+    "timeoutSec": 900,
     "extraArgs": []
   },
-  "dataDir": "data"
+  "dataDir": "data",
+  "permissions": {
+    "readMaterials": true,
+    "webSearch": false,
+    "webFetch": false
+  }
 }

@@ -1,6 +1,5 @@
 ---
 # Adds child nodes below one existing node.
-timeoutSec: 300
 ---
 The learner wants to go deeper into one node of their mind map. Propose new sub-concepts for it.
 

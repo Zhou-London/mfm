@@ -2,9 +2,13 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 import { z } from "zod";
+import { EFFORTS, PROMPT_NAMES, type PromptName } from "@/lib/contracts";
 
 const ROOT = process.cwd();
-const CONFIG_DIR = path.join(ROOT, "config");
+export const CONFIG_DIR = path.join(ROOT, "config");
+export const CONFIG_FILE = path.join(CONFIG_DIR, "mfm.config.json");
+/** Shipped copies of the prompts, used to reset edited ones. */
+export const DEFAULT_PROMPTS_DIR = path.join(CONFIG_DIR, "defaults", "prompts");
 
 const configSchema = z.object({
   claude: z
@@ -12,8 +16,16 @@ const configSchema = z.object({
       bin: z.string().default("claude"),
       model: z.string().default("sonnet"),
       effort: z.string().default("medium"),
-      timeoutSec: z.number().positive().default(600),
+      timeoutSec: z.number().positive().default(900),
       extraArgs: z.array(z.string()).default([]),
+    })
+    .prefault({}),
+  /** Which tool groups the model may use (see PERMISSIONS in contracts). */
+  permissions: z
+    .object({
+      readMaterials: z.boolean().default(true),
+      webSearch: z.boolean().default(false),
+      webFetch: z.boolean().default(false),
     })
     .prefault({}),
   dataDir: z.string().default("data"),
@@ -22,10 +34,9 @@ export type MfmConfig = z.infer<typeof configSchema>;
 
 /** Re-read on every call so edits apply without restarting. */
 export function loadConfig(): MfmConfig {
-  const file = path.join(CONFIG_DIR, "mfm.config.json");
   let raw: unknown = {};
-  if (fs.existsSync(file)) {
-    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (fs.existsSync(CONFIG_FILE)) {
+    raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
   }
   const cfg = configSchema.parse(raw);
   // Test/ops hook: override the model for every call without touching the config file.
@@ -41,14 +52,18 @@ export function mapDir(mapId: string): string {
   return path.join(dataDir(), "maps", mapId);
 }
 
-export type PromptName = "system" | "outline" | "expand" | "explain" | "visualize";
+export { PROMPT_NAMES, type PromptName };
+
+export function promptFile(name: PromptName): string {
+  return path.join(CONFIG_DIR, "prompts", `${name}.md`);
+}
 
 const frontmatterSchema = z
   .object({
-    model: z.string().optional(),
-    effort: z.string().optional(),
-    tools: z.array(z.string()).optional(),
-    timeoutSec: z.number().positive().optional(),
+    model: z.string().trim().min(1).optional(),
+    effort: z.enum(EFFORTS).optional(),
+    tools: z.array(z.string().trim().min(1)).optional(),
+    timeoutSec: z.number().int().min(30).max(7200).optional(),
     /** default values for template variables (overridden by caller vars) */
     vars: z.record(z.string(), z.unknown()).optional(),
   })
@@ -71,18 +86,22 @@ export function renderTemplate(template: string, vars: Record<string, unknown>):
   });
 }
 
-export function loadPrompt(name: PromptName, vars: Record<string, unknown> = {}): LoadedPrompt {
-  const file = path.join(CONFIG_DIR, "prompts", `${name}.md`);
-  const source = fs.readFileSync(file, "utf8");
+/** Parse a prompt file; throws on malformed front matter. */
+export function parsePrompt(source: string) {
   // gray-matter caches by input string; pass a fresh options object to bypass the cache.
   const parsed = matter(source, {});
   const fm = frontmatterSchema.parse(parsed.data ?? {});
+  return { fm, content: parsed.content };
+}
+
+export function loadPrompt(name: PromptName, vars: Record<string, unknown> = {}): LoadedPrompt {
+  const { fm, content } = parsePrompt(fs.readFileSync(promptFile(name), "utf8"));
   const defaults: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(fm.vars ?? {})) {
     defaults[k] = typeof v === "string" ? v.trimEnd() : v;
   }
   return {
-    text: renderTemplate(parsed.content.trim(), { ...defaults, ...vars }),
+    text: renderTemplate(content.trim(), { ...defaults, ...vars }),
     model: fm.model,
     effort: fm.effort,
     tools: fm.tools,

@@ -144,6 +144,57 @@ export const explainBody = z.object({
   question: z.string().trim().max(4000).optional(),
 });
 
+/* ---------- Settings (config/mfm.config.json and config/prompts) ---------- */
+
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const MODEL_ALIASES = ["sonnet", "opus", "haiku", "fable"] as const;
+
+/** Built-in Claude Code tools MFM may hand to the model. Anything else stays unavailable. */
+export const PERMISSIONS = {
+  readMaterials: ["Read", "Glob", "Grep"],
+  webSearch: ["WebSearch"],
+  webFetch: ["WebFetch"],
+} as const;
+export type PermissionKey = keyof typeof PERMISSIONS;
+
+export const permissionsSchema = z.object({
+  readMaterials: z.boolean(),
+  webSearch: z.boolean(),
+  webFetch: z.boolean(),
+});
+
+/** The part of the config the UI edits; everything else in the file is preserved. */
+export const settingsBody = z.object({
+  claude: z.object({
+    bin: z.string().trim().min(1).max(1000),
+    model: z.string().trim().min(1).max(200),
+    effort: z.enum(EFFORTS),
+    timeoutSec: z.number().int().min(30).max(7200),
+  }),
+  permissions: permissionsSchema,
+});
+export type SettingsBody = z.infer<typeof settingsBody>;
+
+export interface SettingsDTO extends SettingsBody {
+  /** MFM_CLAUDE_MODEL, which overrides the configured model when set */
+  envModel: string | null;
+}
+
+export const PROMPT_NAMES = ["system", "outline", "expand", "explain", "visualize"] as const;
+export type PromptName = (typeof PROMPT_NAMES)[number];
+
+export interface PromptDTO {
+  name: PromptName;
+  /** the whole file, front matter included */
+  source: string;
+  /** differs from the shipped default */
+  modified: boolean;
+}
+
+export const promptBody = z.object({
+  source: z.string().min(1).max(200_000),
+});
+
 /* ---------- Claude structured outputs (validated with zod, sent via --json-schema) ---------- */
 
 /** Node keys are Claude-local identifiers (e.g. "n1"); the server maps them to DB ids. */

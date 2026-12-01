@@ -1,6 +1,5 @@
 ---
-# Builds the initial mind map. Tools are enabled automatically (Read, Glob, Grep) only when materials exist.
-timeoutSec: 600
+# Builds the initial mind map. Tools follow the permission settings (reading only when materials exist).
 ---
 Design a learning mind map for the topic below.
 

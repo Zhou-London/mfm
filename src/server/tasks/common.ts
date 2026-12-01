@@ -1,14 +1,30 @@
 import fs from "node:fs";
 import { and, asc, eq } from "drizzle-orm";
 import type { ZodType } from "zod";
-import { loadPrompt, mapDir, type PromptName } from "../config";
+import { PERMISSIONS, type PermissionKey } from "@/lib/contracts";
+import { loadConfig, loadPrompt, mapDir, type PromptName } from "../config";
 import { runClaude, type ClaudeSession } from "../claude/runner";
 import { getDb } from "../db/client";
 import { maps, materials, nodes } from "../db/schema";
 import type { Emit } from "../jobs";
 import { getMapRow, getNodeRow } from "../maps";
 
-export const READ_TOOLS = ["Read", "Glob", "Grep"];
+/**
+ * Tools for one run, from the permission settings. Reading only makes sense when the map has
+ * materials; a prompt's front matter `tools` replaces the reading set but can never bring back a
+ * tool whose switch is off.
+ */
+function toolsFor(promptTools: string[] | undefined, hasMaterials: boolean) {
+  const { permissions } = loadConfig();
+  const keys = Object.keys(PERMISSIONS) as PermissionKey[];
+  const off = new Set<string>(keys.filter((k) => !permissions[k]).flatMap((k) => PERMISSIONS[k]));
+  const tools = new Set<string>(
+    promptTools ?? (hasMaterials && permissions.readMaterials ? PERMISSIONS.readMaterials : []),
+  );
+  if (permissions.webSearch) PERMISSIONS.webSearch.forEach((t) => tools.add(t));
+  if (permissions.webFetch) PERMISSIONS.webFetch.forEach((t) => tools.add(t));
+  return [...tools].filter((t) => !off.has(t));
+}
 const NONE = "none";
 
 export async function materialPaths(mapId: string): Promise<string[]> {
@@ -47,7 +63,7 @@ export async function runPrompt<T>(opts: {
     schema: opts.schema,
     model: prompt.model ?? system.model,
     effort: prompt.effort ?? system.effort,
-    tools: prompt.tools ?? (opts.hasMaterials ? READ_TOOLS : []),
+    tools: toolsFor(prompt.tools, opts.hasMaterials),
     timeoutSec: prompt.timeoutSec,
     session: opts.session,
     onEvent: (e) => opts.emit(e),

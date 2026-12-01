@@ -21,6 +21,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  Settings,
   Trash,
 } from "lucide-react";
 import NextLink from "next/link";
@@ -36,6 +37,7 @@ type DialogState = { kind: "rename" | "delete"; map: MapSummary } | null;
 
 export function Sidebar() {
   const pathname = usePathname();
+  const router = useRouter();
   const activeId = /^\/m\/([^/]+)/.exec(pathname)?.[1] ?? null;
   const { data: maps } = useMaps();
   const [collapsed, setCollapsed] = useState(false);
@@ -59,6 +61,13 @@ export function Sidebar() {
             onPress={() => setCreating(true)}
           >
             <Plus className="size-4" />
+          </IconAction>
+          <IconAction
+            label="设置"
+            variant={pathname === "/settings" ? "secondary" : "ghost"}
+            onPress={() => router.push("/settings")}
+          >
+            <Settings className="size-4" />
           </IconAction>
           <IconAction
             label={collapsed ? "展开侧栏" : "收起侧栏"}
@@ -116,11 +125,13 @@ function IconAction({
   onPress,
   children,
   className,
+  variant = "ghost",
 }: {
   label: string;
   onPress: () => void;
   children: ReactNode;
   className?: string;
+  variant?: "ghost" | "secondary";
 }) {
   return (
     <Tooltip delay={400}>
@@ -129,7 +140,7 @@ function IconAction({
         aria-label={label}
         className={className}
         size="sm"
-        variant="ghost"
+        variant={variant}
         onPress={onPress}
       >
         {children}

@@ -1,6 +1,5 @@
 ---
 # Deep explanation of one node, or an answer to a follow-up question about it.
-timeoutSec: 600
 ---
 Explain one concept from the learner's mind map.
 

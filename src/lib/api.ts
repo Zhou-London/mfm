@@ -1,5 +1,9 @@
 import type {
   JobDTO,
+  PromptDTO,
+  PromptName,
+  SettingsBody,
+  SettingsDTO,
   MapDetail,
   MapMode,
   NodeDTO,
@@ -44,11 +48,17 @@ export const keys = {
   maps: "/api/maps",
   map: (mapId: string) => `/api/maps/${mapId}`,
   contents: (mapId: string, nodeId: string) => `/api/maps/${mapId}/nodes/${nodeId}/contents`,
+  settings: "/api/settings",
+  prompt: (name: PromptName) => `/api/settings/prompts/${name}`,
 };
 
 const node = (mapId: string, nodeId: string) => `/api/maps/${mapId}/nodes/${nodeId}`;
 
 export const api = {
+  saveSettings: (body: SettingsBody) => request<SettingsDTO>(keys.settings, json("PUT", body)),
+  savePrompt: (name: PromptName, source: string) =>
+    request<PromptDTO>(keys.prompt(name), json("PUT", { source })),
+  resetPrompt: (name: PromptName) => request<PromptDTO>(keys.prompt(name), json("DELETE")),
   createMap: (form: FormData) =>
     request<{ map: MapDetail; jobId: string }>(keys.maps, { method: "POST", body: form }),
   patchMap: (mapId: string, body: { title?: string; mode?: MapMode }) =>

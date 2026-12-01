@@ -1,6 +1,5 @@
 ---
 # Generates a self-contained interactive HTML widget or a Three.js animation for one node.
-timeoutSec: 900
 vars:
   runtime: |
     - The document is rendered in a sandboxed, isolated iframe: scripts run, but do NOT use localStorage/sessionStorage/IndexedDB/cookies, and there is NO network (no fetch, no CDN, no external fonts or images), NO alert/confirm/prompt, NO popups or forms submission.

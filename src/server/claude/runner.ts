@@ -1,7 +1,15 @@
 import { spawn } from "node:child_process";
 import path from "node:path";
 import { z, type ZodType } from "zod";
+import { PERMISSIONS } from "@/lib/contracts";
 import { loadConfig } from "../config";
+
+/**
+ * Tools MFM pre-approves. Only the web tools need it: reads are already allowed inside the map's
+ * working directory, and an allow rule for Read would open the whole disk. Anything else that asks
+ * for permission is denied (--permission-prompts none).
+ */
+const APPROVABLE = new Set<string>([...PERMISSIONS.webSearch, ...PERMISSIONS.webFetch]);
 
 export type ClaudeSession =
   | { mode: "new"; id: string }
@@ -106,6 +114,7 @@ function buildArgs(opts: {
     opts.effort,
     "--tools",
     opts.tools.join(","),
+    ...approved(opts.tools),
     "--strict-mcp-config",
     "--disable-slash-commands",
     "--permission-prompts",
@@ -118,6 +127,12 @@ function buildArgs(opts: {
   else args.push("--no-session-persistence");
   args.push(...opts.extraArgs);
   return args;
+}
+
+/** Web tools would otherwise prompt and be denied; approve the ones the settings enabled. */
+function approved(tools: string[]): string[] {
+  const list = tools.filter((t) => APPROVABLE.has(t));
+  return list.length ? ["--allowedTools", list.join(",")] : [];
 }
 
 function killTree(pid: number | undefined) {
