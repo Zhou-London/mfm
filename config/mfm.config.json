@@ -1,0 +1,10 @@
+{
+  "claude": {
+    "bin": "claude",
+    "model": "sonnet",
+    "effort": "medium",
+    "timeoutSec": 600,
+    "extraArgs": []
+  },
+  "dataDir": "data"
+}
