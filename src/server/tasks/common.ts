@@ -1,40 +1,19 @@
 import fs from "node:fs";
 import { and, asc, eq } from "drizzle-orm";
 import type { ZodType } from "zod";
-import { PERMISSIONS, type PermissionKey } from "@/lib/contracts";
-import { loadConfig, loadPrompt, mapDir, type PromptName } from "../config";
-import { runClaude, type ClaudeSession } from "../claude/runner";
+import type { PromptName } from "@/lib/contracts";
+import { loadPrompt, mapDir } from "../config";
+import { runAgent, type AgentSession } from "../agent/runner";
 import { getDb } from "../db/client";
-import { maps, materials, nodes } from "../db/schema";
+import { contents, maps, nodes } from "../db/schema";
 import type { Emit } from "../jobs";
 import { getMapRow, getNodeRow } from "../maps";
+import { prepareMaterialPaths } from "../materials";
 
-/**
- * Tools for one run, from the permission settings. Reading only makes sense when the map has
- * materials; a prompt's front matter `tools` replaces the reading set but can never bring back a
- * tool whose switch is off.
- */
-function toolsFor(promptTools: string[] | undefined, hasMaterials: boolean) {
-  const { permissions } = loadConfig();
-  const keys = Object.keys(PERMISSIONS) as PermissionKey[];
-  const off = new Set<string>(keys.filter((k) => !permissions[k]).flatMap((k) => PERMISSIONS[k]));
-  const tools = new Set<string>(
-    promptTools ?? (hasMaterials && permissions.readMaterials ? PERMISSIONS.readMaterials : []),
-  );
-  if (permissions.webSearch) PERMISSIONS.webSearch.forEach((t) => tools.add(t));
-  if (permissions.webFetch) PERMISSIONS.webFetch.forEach((t) => tools.add(t));
-  return [...tools].filter((t) => !off.has(t));
-}
 const NONE = "none";
 
 export async function materialPaths(mapId: string): Promise<string[]> {
-  const rows = await getDb()
-    .select({ path: materials.path })
-    .from(materials)
-    .where(eq(materials.mapId, mapId))
-    .orderBy(asc(materials.createdAt))
-    .all();
-  return rows.map((r) => r.path);
+  return prepareMaterialPaths(mapId);
 }
 
 export function ensureMapDir(mapId: string): string {
@@ -43,29 +22,25 @@ export function ensureMapDir(mapId: string): string {
   return dir;
 }
 
-/** Run one prompt from config/prompts through Claude and return the validated output. */
+/** Run one prompt from config/prompts through the configured agent CLI (`agy` or `claude`). */
 export async function runPrompt<T>(opts: {
-  name: PromptName;
+  name: Exclude<PromptName, "system">;
   mapId: string;
   vars: Record<string, unknown>;
   schema: ZodType<T>;
-  session: ClaudeSession;
-  hasMaterials: boolean;
+  session: AgentSession;
+  /** top-level string field of the output to stream to the learner while it is written */
+  stream?: string;
   emit: Emit;
   signal?: AbortSignal;
 }): Promise<{ output: T; sessionId: string }> {
-  const prompt = loadPrompt(opts.name, opts.vars);
-  const system = loadPrompt("system");
-  return runClaude({
+  return runAgent({
     cwd: ensureMapDir(opts.mapId),
-    prompt: prompt.text,
-    appendSystemPrompt: system.text,
+    prompt: loadPrompt(opts.name, opts.vars),
+    appendSystemPrompt: loadPrompt("system"),
     schema: opts.schema,
-    model: prompt.model ?? system.model,
-    effort: prompt.effort ?? system.effort,
-    tools: toolsFor(prompt.tools, opts.hasMaterials),
-    timeoutSec: prompt.timeoutSec,
     session: opts.session,
+    streamField: opts.stream,
     onEvent: (e) => opts.emit(e),
     signal: opts.signal,
   });
@@ -76,11 +51,24 @@ function bulletList(items: { title: string; summary?: string }[]): string {
   return items.map((i) => (i.summary ? `- ${i.title}: ${i.summary}` : `- ${i.title}`)).join("\n");
 }
 
+/** The whole map as an indented outline (a child builds on its parent); the current node is marked. */
+function outlineOf(all: (typeof nodes.$inferSelect)[], currentId: string): string {
+  const kids = new Map<string | null, typeof all>();
+  for (const n of all) kids.set(n.parentId, [...(kids.get(n.parentId) ?? []), n]);
+  const lines: string[] = [];
+  const visit = (n: (typeof all)[number], depth: number) => {
+    lines.push(`${"  ".repeat(depth)}- ${n.title}${n.id === currentId ? "  ← this node" : ""}`);
+    for (const c of kids.get(n.id) ?? []) visit(c, depth + 1);
+  };
+  for (const root of kids.get(null) ?? []) visit(root, 0);
+  return lines.join("\n");
+}
+
 export interface NodeContext {
   map: typeof maps.$inferSelect;
   node: typeof nodes.$inferSelect;
   hasMaterials: boolean;
-  session: ClaudeSession;
+  session: AgentSession;
   vars: Record<string, string>;
 }
 
@@ -106,6 +94,8 @@ export async function nodeContext(mapId: string, nodeId: string): Promise<NodeCo
   const parent = node.parentId ? byId.get(node.parentId) : undefined;
   const children = all.filter((n) => n.parentId === node.id);
   const siblings = all.filter((n) => n.id !== node.id && n.parentId === node.parentId && node.parentId !== null);
+  // The root is the map's title; everything between it and the node is what the node builds on.
+  const prerequisites = chain.slice(1, -1);
   const mats = await materialPaths(mapId);
 
   return {
@@ -117,17 +107,66 @@ export async function nodeContext(mapId: string, nodeId: string): Promise<NodeCo
       topic: map.topic,
       goal: map.goal || NONE,
       materials: mats.length ? mats.join("\n") : NONE,
+      role: node.parentId === null ? "root" : "node",
       path: chain.map((n) => n.title).join(" › "),
       title: node.title,
       summary: node.summary || NONE,
-      parent: parent ? `${parent.title}: ${parent.summary}` : NONE,
+      levels: String(node.levels),
+      parent: parent && parent.parentId !== null ? `${parent.title}: ${parent.summary}` : NONE,
+      prerequisites: bulletList(prerequisites),
       children: bulletList(children),
       siblings: bulletList(siblings.map((s) => ({ title: s.title }))),
+      map: outlineOf(all, node.id),
     },
   };
 }
 
-export const orNone = (s: string | undefined | null) => (s && s.trim() ? s.trim() : NONE);
+/**
+ * A node's lesson as the learner reads it: the text of each level from 1 to `upTo` that has been
+ * written (the newest, if a level was written more than once), each under a "### Level k" line.
+ * `none` when there is nothing.
+ */
+export async function lessonText(nodeId: string, upTo: number): Promise<string> {
+  const rows = await getDb()
+    .select({ level: contents.level, body: contents.body })
+    .from(contents)
+    .where(and(eq(contents.nodeId, nodeId), eq(contents.kind, "explanation")))
+    .orderBy(asc(contents.createdAt))
+    .all();
+  const byLevel = new Map<number, string>();
+  for (const r of rows) {
+    if (r.level !== null && r.level <= upTo) byLevel.set(r.level, r.body);
+  }
+  if (byLevel.size === 0) return NONE;
+  return [...byLevel.entries()]
+    .sort(([a], [b]) => a - b)
+    .map(([level, body]) => `### Level ${level}\n${body.trim()}`)
+    .join("\n\n");
+}
+
+/** How many times an arranged tree is handed back to Claude to look for dependencies off a node's path. */
+export const AUDIT_ROUNDS = 2;
+
+/** An arranged tree as an indented list of `key · title`, for the audit. `note` is appended to a line. */
+export function treeWithKeys(
+  items: { key: string; title: string; parent: string | null; note?: string }[],
+  rootKey: string,
+): string {
+  const kids = new Map<string, typeof items>();
+  for (const n of items) {
+    if (n.parent !== null) kids.set(n.parent, [...(kids.get(n.parent) ?? []), n]);
+  }
+  const lines: string[] = [];
+  const visit = (n: (typeof items)[number], depth: number) => {
+    lines.push(`${"  ".repeat(depth)}- ${n.key} · ${n.title.trim()}${n.note ? ` ${n.note}` : ""}`);
+    for (const c of kids.get(n.key) ?? []) visit(c, depth + 1);
+  };
+  const root = items.find((n) => n.key === rootKey);
+  if (root) visit(root, 0);
+  return lines.join("\n");
+}
+
+export const orNone =(s: string | undefined | null) => (s && s.trim() ? s.trim() : NONE);
 
 /**
  * Order items so every parent precedes its children, otherwise following `rank` (stable).

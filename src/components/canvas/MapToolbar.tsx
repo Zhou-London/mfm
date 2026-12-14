@@ -1,42 +1,32 @@
 "use client";
 
-import {
-  Button,
-  Meter,
-  Separator,
-  ToggleButton,
-  ToggleButtonGroup,
-  Toolbar,
-  Tooltip,
-} from "@heroui/react";
-import { EyeOff, ListChevronsDownUp, Maximize, Network, StepForward } from "lucide-react";
+import { Button, Meter, Separator, Toolbar, Tooltip } from "@heroui/react";
+import { ListChevronsDownUp, Maximize, Star, StepForward } from "lucide-react";
 import type { ReactNode } from "react";
-import type { MapMode } from "@/lib/contracts";
 
 interface Props {
-  mode: MapMode;
+  /** nodes not unlocked yet */
   hiddenCount: number;
-  learned: number;
-  total: number;
+  /** stars earned, out of one per lesson level on the map */
+  stars: number;
+  starTotal: number;
   revealing: boolean;
   onRevealNext: () => void;
   onRevealAll: () => void;
   onFit: () => void;
-  onModeChange: (mode: MapMode) => void;
 }
 
 export function MapToolbar(props: Props) {
-  const { mode, hiddenCount, learned, total, revealing } = props;
-  const canReveal = hiddenCount > 0 && !revealing;
+  const { hiddenCount, stars, starTotal, revealing } = props;
   return (
     <Toolbar isAttached aria-label="导图工具" className="items-center shadow-surface">
-      {mode === "progressive" && (
+      {hiddenCount > 0 && (
         <>
-          <Tip label="下一个 (→ / 空格)">
+          <Tip label="解锁下一个 (→ / 空格)">
             <Button
               isIconOnly
-              aria-label="显示下一个"
-              isDisabled={!canReveal}
+              aria-label="解锁下一个"
+              isDisabled={revealing}
               size="sm"
               variant="ghost"
               onPress={props.onRevealNext}
@@ -44,11 +34,11 @@ export function MapToolbar(props: Props) {
               <StepForward className="size-4" />
             </Button>
           </Tip>
-          <Tip label="全部显示">
+          <Tip label="全部解锁">
             <Button
               isIconOnly
-              aria-label="全部显示"
-              isDisabled={!canReveal}
+              aria-label="全部解锁"
+              isDisabled={revealing}
               size="sm"
               variant="ghost"
               onPress={props.onRevealAll}
@@ -56,6 +46,7 @@ export function MapToolbar(props: Props) {
               <ListChevronsDownUp className="size-4" />
             </Button>
           </Tip>
+          <Separator className="h-5" orientation="vertical" />
         </>
       )}
       <Tip label="适应画布">
@@ -63,48 +54,25 @@ export function MapToolbar(props: Props) {
           <Maximize className="size-4" />
         </Button>
       </Tip>
-      <Separator orientation="vertical" className="h-5" />
-      <ToggleButtonGroup
-        disallowEmptySelection
-        aria-label="展开方式"
-        selectedKeys={[mode]}
-        selectionMode="single"
-        size="sm"
-        onSelectionChange={(keys) => {
-          const next = [...keys][0] as MapMode | undefined;
-          if (next && next !== mode) props.onModeChange(next);
-        }}
-      >
-        <Tip label="渐进展开">
-          <ToggleButton isIconOnly aria-label="渐进展开" id="progressive">
-            <EyeOff className="size-4" />
-          </ToggleButton>
-        </Tip>
-        <Tip label="完整导图">
-          <ToggleButton isIconOnly aria-label="完整导图" id="full">
-            <ToggleButtonGroup.Separator />
-            <Network className="size-4" />
-          </ToggleButton>
-        </Tip>
-      </ToggleButtonGroup>
-      {total > 0 && (
+      {starTotal > 0 && (
         <>
-          <Separator orientation="vertical" className="h-5" />
+          <Separator className="h-5" orientation="vertical" />
           <Meter
-              aria-label="已掌握"
-              className="flex w-28 flex-row items-center gap-2 px-1"
-              color="success"
-              maxValue={total}
-              size="sm"
-              value={learned}
-            >
-              <Meter.Track className="flex-1">
-                <Meter.Fill />
-              </Meter.Track>
-              <span className="text-xs text-muted tabular-nums">
-                {learned}/{total}
-              </span>
-            </Meter>
+            aria-label="星星"
+            className="flex w-36 flex-row items-center gap-2 px-1"
+            color="warning"
+            maxValue={starTotal}
+            size="sm"
+            value={stars}
+          >
+            <Star className="mfm-star size-3.5 shrink-0" fill="currentColor" />
+            <Meter.Track className="flex-1">
+              <Meter.Fill />
+            </Meter.Track>
+            <span className="text-xs text-muted tabular-nums">
+              {stars}/{starTotal}
+            </span>
+          </Meter>
         </>
       )}
     </Toolbar>

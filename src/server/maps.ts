@@ -1,17 +1,18 @@
 import fs from "node:fs";
-import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type {
   ContentDTO,
-  EdgeDTO,
   MapDetail,
   MapSummary,
   MaterialDTO,
   NodeDTO,
-  NodeState,
+  PatchNodeBody,
 } from "@/lib/contracts";
+import { canEarn } from "@/lib/graph";
 import { mapDir } from "./config";
+import { closeWarmAgyForDir } from "./agy/runner";
 import { getDb } from "./db/client";
-import { contents, edges, maps, materials, nodes } from "./db/schema";
+import { contents, maps, materials, nodes } from "./db/schema";
 import { abortJobsForMap, runningJobsForMap } from "./jobs";
 
 export class HttpError extends Error {
@@ -46,20 +47,43 @@ export async function touchMap(mapId: string) {
   await getDb().update(maps).set({ updatedAt: Date.now() }).where(eq(maps.id, mapId));
 }
 
-async function nodeCounts(): Promise<Map<string, { total: number; learned: number }>> {
+interface Counts {
+  /** nodes to learn — the root is the map's title, so it is not counted */
+  total: number;
+  stars: number;
+  starTotal: number;
+}
+
+function countsOf(rows: Pick<NodeRow, "parentId" | "levels" | "stars">[]): Counts {
+  const learnable = rows.filter((n) => n.parentId !== null);
+  return {
+    total: learnable.length,
+    stars: learnable.reduce((sum, n) => sum + Math.min(n.stars, n.levels), 0),
+    starTotal: learnable.reduce((sum, n) => sum + n.levels, 0),
+  };
+}
+
+async function nodeCounts(): Promise<Map<string, Counts>> {
   const rows = await getDb()
     .select({
       mapId: nodes.mapId,
       total: sql<number>`count(*)`,
-      learned: sql<number>`sum(case when ${nodes.state} = 'learned' then 1 else 0 end)`,
+      stars: sql<number>`sum(min(${nodes.stars}, ${nodes.levels}))`,
+      starTotal: sql<number>`sum(${nodes.levels})`,
     })
     .from(nodes)
+    .where(isNotNull(nodes.parentId))
     .groupBy(nodes.mapId)
     .all();
-  return new Map(rows.map((r) => [r.mapId, { total: Number(r.total), learned: Number(r.learned ?? 0) }]));
+  return new Map(
+    rows.map((r) => [
+      r.mapId,
+      { total: Number(r.total), stars: Number(r.stars ?? 0), starTotal: Number(r.starTotal ?? 0) },
+    ]),
+  );
 }
 
-function toSummary(m: MapRow, c?: { total: number; learned: number }): MapSummary {
+function toSummary(m: MapRow, c?: Counts): MapSummary {
   return {
     id: m.id,
     title: m.title,
@@ -67,7 +91,8 @@ function toSummary(m: MapRow, c?: { total: number; learned: number }): MapSummar
     mode: m.mode,
     status: m.status,
     nodeCount: c?.total ?? 0,
-    learnedCount: c?.learned ?? 0,
+    stars: c?.stars ?? 0,
+    starTotal: c?.starTotal ?? 0,
     createdAt: m.createdAt,
     updatedAt: m.updatedAt,
   };
@@ -90,13 +115,23 @@ export function toNodeDTO(n: NodeRow, contentCount = 0): NodeDTO {
     order: n.order,
     depth: n.depth,
     state: n.state,
-    complexity: n.complexity,
+    levels: n.levels,
+    stars: Math.min(n.stars, n.levels),
+    quizPassed: n.quizPassed,
     contentCount,
   };
 }
 
 export function toContentDTO(c: typeof contents.$inferSelect): ContentDTO {
-  return { id: c.id, nodeId: c.nodeId, kind: c.kind, title: c.title, body: c.body, createdAt: c.createdAt };
+  return {
+    id: c.id,
+    nodeId: c.nodeId,
+    kind: c.kind,
+    level: c.level,
+    title: c.title,
+    body: c.body,
+    createdAt: c.createdAt,
+  };
 }
 
 async function contentCounts(mapId: string): Promise<Map<string, number>> {
@@ -122,31 +157,19 @@ export async function getNodeDTO(mapId: string, nodeId: string): Promise<NodeDTO
 export async function getMapDetail(mapId: string): Promise<MapDetail> {
   const db = getDb();
   const m = await getMapRow(mapId);
-  const [nodeRows, edgeRows, materialRows, counts, activeJobs] = await Promise.all([
+  const [nodeRows, materialRows, counts, activeJobs] = await Promise.all([
     db.select().from(nodes).where(eq(nodes.mapId, mapId)).orderBy(asc(nodes.order)).all(),
-    db.select().from(edges).where(eq(edges.mapId, mapId)).all(),
     db.select().from(materials).where(eq(materials.mapId, mapId)).orderBy(asc(materials.createdAt)).all(),
     contentCounts(mapId),
     runningJobsForMap(mapId),
   ]);
   const nodeDTOs = nodeRows.map((n) => toNodeDTO(n, counts.get(n.id) ?? 0));
-  const edgeDTOs: EdgeDTO[] = edgeRows.map((e) => ({
-    id: e.id,
-    source: e.source,
-    target: e.target,
-    kind: e.kind,
-    label: e.label,
-  }));
   const materialDTOs: MaterialDTO[] = materialRows.map((x) => ({ id: x.id, name: x.name, mime: x.mime, size: x.size }));
   return {
-    ...toSummary(m, {
-      total: nodeRows.length,
-      learned: nodeRows.filter((n) => n.state === "learned").length,
-    }),
+    ...toSummary(m, countsOf(nodeRows)),
     goal: m.goal,
     materials: materialDTOs,
     nodes: nodeDTOs,
-    edges: edgeDTOs,
     activeJobs,
   };
 }
@@ -168,6 +191,22 @@ export async function revealNext(mapId: string): Promise<string[]> {
   return [next.id];
 }
 
+/** Reveal the hidden nodes that build directly on `nodeId`; ids returned in learning order. */
+async function revealChildren(mapId: string, nodeId: string): Promise<string[]> {
+  const db = getDb();
+  const hidden = await db
+    .select({ id: nodes.id })
+    .from(nodes)
+    .where(and(eq(nodes.mapId, mapId), eq(nodes.parentId, nodeId), eq(nodes.state, "hidden")))
+    .orderBy(asc(nodes.order))
+    .all();
+  if (hidden.length === 0) return [];
+  const ids = hidden.map((h) => h.id);
+  await db.update(nodes).set({ state: "revealed" }).where(inArray(nodes.id, ids));
+  await touchMap(mapId);
+  return ids;
+}
+
 /** Reveal every hidden node; ids returned in learning order. */
 export async function revealAll(mapId: string): Promise<string[]> {
   const db = getDb();
@@ -184,16 +223,61 @@ export async function revealAll(mapId: string): Promise<string[]> {
   return ids;
 }
 
-export async function setNodeState(
+async function hasContent(nodeId: string, kind: "explanation" | "quiz", level?: number): Promise<boolean> {
+  const row = await getDb()
+    .select({ id: contents.id })
+    .from(contents)
+    .where(
+      and(
+        eq(contents.nodeId, nodeId),
+        eq(contents.kind, kind),
+        level === undefined ? undefined : eq(contents.level, level),
+      ),
+    )
+    .get();
+  return row !== undefined;
+}
+
+/**
+ * Record progress on a node: its stars (one more, or any number fewer), or that its quiz was passed.
+ * A star is earned for a level that has been written, in order, and only as far as the node it builds
+ * on has got (see `canEarn`). The first star unlocks what builds on the node.
+ */
+export async function setNodeProgress(
   mapId: string,
   nodeId: string,
-  state: NodeState,
+  patch: PatchNodeBody,
 ): Promise<{ node: NodeDTO; revealed: string[] }> {
   const m = await getMapRow(mapId);
-  await getNodeRow(mapId, nodeId);
-  await getDb().update(nodes).set({ state }).where(eq(nodes.id, nodeId));
+  const row = await getNodeRow(mapId, nodeId);
+  if (row.parentId === null) throw new HttpError(400, "the root is not a node to learn");
+  const db = getDb();
+  let revealed: string[] = [];
+
+  if (patch.quizPassed) {
+    if (row.stars < row.levels) throw new HttpError(409, "the quiz comes after the last level");
+    if (!(await hasContent(nodeId, "quiz"))) throw new HttpError(409, "this node has no quiz yet");
+    await db.update(nodes).set({ quizPassed: true }).where(eq(nodes.id, nodeId));
+  } else if (patch.stars !== undefined && patch.stars !== row.stars) {
+    const stars = patch.stars;
+    if (stars > row.stars) {
+      const parent = await db.select().from(nodes).where(eq(nodes.id, row.parentId)).get();
+      if (!canEarn(row, stars, parent)) throw new HttpError(409, "this star cannot be earned yet");
+      if (!(await hasContent(nodeId, "explanation", stars))) {
+        throw new HttpError(409, "this level has not been written yet");
+      }
+      await db.update(nodes).set({ stars }).where(eq(nodes.id, nodeId));
+      // The first star unlocks what builds on the node; at the end of a branch, move on along the learning order.
+      if (row.stars === 0 && m.mode === "progressive") {
+        revealed = await revealChildren(mapId, nodeId);
+        if (revealed.length === 0) revealed = await revealNext(mapId);
+      }
+    } else {
+      // Taking stars back also takes back the quiz, which belongs to the finished lesson.
+      await db.update(nodes).set({ stars, quizPassed: false }).where(eq(nodes.id, nodeId));
+    }
+  }
   await touchMap(mapId);
-  const revealed = state === "learned" && m.mode === "progressive" ? await revealNext(mapId) : [];
   return { node: await getNodeDTO(mapId, nodeId), revealed };
 }
 
@@ -210,6 +294,7 @@ export async function patchMap(mapId: string, patch: { title?: string; mode?: "p
 export async function deleteMap(mapId: string) {
   await getMapRow(mapId);
   await abortJobsForMap(mapId);
+  await closeWarmAgyForDir(mapDir(mapId));
   await getDb().delete(maps).where(eq(maps.id, mapId)); // children via ON DELETE CASCADE
   await fs.promises
     .rm(mapDir(mapId), { recursive: true, force: true, maxRetries: 10, retryDelay: 300 })
@@ -221,7 +306,6 @@ export async function clearMapStructure(mapId: string) {
   const db = getDb();
   await db.batch([
     db.delete(contents).where(eq(contents.mapId, mapId)),
-    db.delete(edges).where(eq(edges.mapId, mapId)),
     db.delete(nodes).where(eq(nodes.mapId, mapId)),
   ]);
 }
@@ -256,6 +340,6 @@ export async function getVisualHtml(contentId: string): Promise<string> {
     .from(contents)
     .where(eq(contents.id, contentId))
     .get();
-  if (!row || row.kind === "explanation") throw new HttpError(404, "content not found");
+  if (!row || (row.kind !== "interactive" && row.kind !== "animation")) throw new HttpError(404, "content not found");
   return row.body;
 }

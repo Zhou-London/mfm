@@ -36,24 +36,18 @@ CREATE TABLE IF NOT EXISTS nodes (
   "order" INTEGER NOT NULL,
   depth INTEGER NOT NULL,
   state TEXT NOT NULL,
-  complexity INTEGER NOT NULL DEFAULT 0,
+  levels INTEGER NOT NULL DEFAULT 1,
+  stars INTEGER NOT NULL DEFAULT 0,
+  quiz_passed INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS nodes_map ON nodes(map_id);
-CREATE TABLE IF NOT EXISTS edges (
-  id TEXT PRIMARY KEY NOT NULL,
-  map_id TEXT NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
-  source TEXT NOT NULL,
-  target TEXT NOT NULL,
-  kind TEXT NOT NULL,
-  label TEXT
-);
-CREATE INDEX IF NOT EXISTS edges_map ON edges(map_id);
 CREATE TABLE IF NOT EXISTS contents (
   id TEXT PRIMARY KEY NOT NULL,
   map_id TEXT NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
   node_id TEXT NOT NULL,
   kind TEXT NOT NULL,
+  level INTEGER,
   title TEXT NOT NULL,
   body TEXT NOT NULL,
   created_at INTEGER NOT NULL
@@ -64,6 +58,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   map_id TEXT NOT NULL REFERENCES maps(id) ON DELETE CASCADE,
   node_id TEXT,
   kind TEXT NOT NULL,
+  level INTEGER,
   status TEXT NOT NULL,
   error TEXT,
   created_at INTEGER NOT NULL,
@@ -71,6 +66,45 @@ CREATE TABLE IF NOT EXISTS jobs (
 );
 CREATE INDEX IF NOT EXISTS jobs_map ON jobs(map_id);
 `;
+
+/**
+ * Bring a database written by an earlier version up to the tables above. Each step looks at the
+ * columns that are there, so it runs once and is safe to run again.
+ */
+function migrate(sqlite: DatabaseSync) {
+  const columns = (table: string) =>
+    new Set((sqlite.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+
+  // Nodes used to be "learned" or not, with a complexity estimate. They now have a lesson of 1–3 levels
+  // and a star per finished level; the root, which is only the map's title, has none.
+  const node = columns("nodes");
+  if (!node.has("levels")) {
+    sqlite.exec("BEGIN");
+    try {
+      sqlite.exec(`
+        ALTER TABLE nodes ADD COLUMN levels INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE nodes ADD COLUMN stars INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE nodes ADD COLUMN quiz_passed INTEGER NOT NULL DEFAULT 0;
+      `);
+      if (node.has("complexity")) {
+        sqlite.exec("UPDATE nodes SET levels = CASE WHEN complexity >= 3 THEN 3 WHEN complexity = 2 THEN 2 ELSE 1 END");
+      }
+      sqlite.exec(`
+        UPDATE nodes SET levels = 0 WHERE parent_id IS NULL;
+        UPDATE nodes SET stars = levels, state = 'revealed' WHERE state = 'learned';
+      `);
+      sqlite.exec("COMMIT");
+    } catch (err) {
+      sqlite.exec("ROLLBACK");
+      throw err;
+    }
+  }
+  if (columns("nodes").has("complexity")) sqlite.exec("ALTER TABLE nodes DROP COLUMN complexity");
+
+  // Explanations written before lessons had levels stay as they are: extra reading with no level.
+  if (!columns("contents").has("level")) sqlite.exec("ALTER TABLE contents ADD COLUMN level INTEGER");
+  if (!columns("jobs").has("level")) sqlite.exec("ALTER TABLE jobs ADD COLUMN level INTEGER");
+}
 
 type Method = "run" | "all" | "values" | "get";
 export type Db = SqliteRemoteDatabase<typeof schema>;
@@ -103,6 +137,9 @@ function init(): DbHandle {
   const sqlite = new DatabaseSync(path.join(dir, "mfm.db"));
   sqlite.exec("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
   sqlite.exec(DDL);
+  migrate(sqlite);
+  // Maps used to carry cross links; a map is now a plain dependency tree (nodes.parent_id).
+  sqlite.exec("DROP TABLE IF EXISTS edges");
 
   // Anything left "running" belongs to a previous server process.
   const now = Date.now();

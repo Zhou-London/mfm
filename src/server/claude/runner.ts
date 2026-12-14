@@ -1,71 +1,34 @@
 import { spawn } from "node:child_process";
-import path from "node:path";
-import { z, type ZodType } from "zod";
-import { PERMISSIONS } from "@/lib/contracts";
-import { loadConfig } from "../config";
+import { z } from "zod";
+import { buildUserArgs } from "@/lib/command";
+import { partialStringField } from "@/lib/partialJson";
+import {
+  AgentRunError,
+  DRAFT_INTERVAL_MS,
+  encodeSessionId,
+  jsonSchemaFor,
+  killTree,
+  normalizeSessionFor,
+  rel,
+  short,
+  STDERR_TAIL,
+  type AgentSession,
+  type RunAgentOptions,
+  type RunAgentResult,
+  type RunnerEvent,
+} from "../agent/types";
+import { commandOptionsOf, loadConfig } from "../config";
 
-/**
- * Tools MFM pre-approves. Only the web tools need it: reads are already allowed inside the map's
- * working directory, and an allow rule for Read would open the whole disk. Anything else that asks
- * for permission is denied (--permission-prompts none).
- */
-const APPROVABLE = new Set<string>([...PERMISSIONS.webSearch, ...PERMISSIONS.webFetch]);
+export {
+  AgentRunError as ClaudeRunError,
+  type AgentSession as ClaudeSession,
+  type RunAgentOptions as RunClaudeOptions,
+  type RunAgentResult as RunClaudeResult,
+  type RunnerEvent,
+};
 
-export type ClaudeSession =
-  | { mode: "new"; id: string }
-  | { mode: "fork"; resumeId: string }
-  | { mode: "none" };
-
-export type RunnerEvent = { type: "activity"; text: string } | { type: "delta"; text: string };
-
-export interface RunClaudeOptions<T> {
-  cwd: string;
-  prompt: string;
-  appendSystemPrompt: string;
-  schema: ZodType<T>;
-  model?: string;
-  effort?: string;
-  /** Claude Code built-in tool names; empty = no tools */
-  tools: string[];
-  session: ClaudeSession;
-  timeoutSec?: number;
-  onEvent?: (e: RunnerEvent) => void;
-  signal?: AbortSignal;
-}
-
-export interface RunClaudeResult<T> {
-  output: T;
-  sessionId: string;
-}
-
-export class ClaudeRunError extends Error {
-  constructor(
-    message: string,
-    readonly reason: "spawn" | "timeout" | "aborted" | "exit" | "result" | "validation",
-  ) {
-    super(message);
-    this.name = "ClaudeRunError";
-  }
-}
-
-const STDERR_TAIL = 2000;
-
-function jsonSchemaFor(schema: ZodType): string {
-  const js = z.toJSONSchema(schema) as Record<string, unknown>;
-  delete js.$schema;
-  return JSON.stringify(js);
-}
-
-function short(s: string, n = 120): string {
-  const one = s.replace(/\s+/g, " ").trim();
-  return one.length > n ? one.slice(0, n - 1) + "…" : one;
-}
-
-function rel(cwd: string, p: unknown): string {
-  if (typeof p !== "string") return "";
-  const r = path.isAbsolute(p) ? path.relative(cwd, p) : p;
-  return (r && !r.startsWith("..") ? r : p).replace(/\\/g, "/");
-}
+/** The tool Claude Code answers through when it is given --json-schema. */
+const OUTPUT_TOOL = "StructuredOutput";
 
 /** Human-readable one-liner for a tool_use block. */
 function describeTool(cwd: string, name: string, input: Record<string, unknown>): string {
@@ -92,82 +55,60 @@ function describeTool(cwd: string, name: string, input: Record<string, unknown>)
   }
 }
 
+/**
+ * MFM's own flags (print mode, streamed JSON with partial messages, schema output, plugin prompt, session) followed by the
+ * user's flags from the settings, which decide model, effort, tools, permissions and the rest.
+ */
 function buildArgs(opts: {
-  model: string;
-  effort: string;
-  tools: string[];
   schemaJson: string;
   appendSystemPrompt: string;
-  session: ClaudeSession;
-  extraArgs: string[];
+  session: AgentSession;
+  userArgs: string[];
 }): string[] {
   const args = [
     "-p",
     "--output-format",
     "stream-json",
     "--verbose",
+    "--include-partial-messages",
     "--json-schema",
     opts.schemaJson,
-    "--model",
-    opts.model,
-    "--effort",
-    opts.effort,
-    "--tools",
-    opts.tools.join(","),
-    ...approved(opts.tools),
-    "--strict-mcp-config",
-    "--disable-slash-commands",
-    "--permission-prompts",
-    "none",
     "--append-system-prompt",
     opts.appendSystemPrompt,
   ];
   if (opts.session.mode === "new") args.push("--session-id", opts.session.id);
+  else if (opts.session.mode === "resume") args.push("--resume", opts.session.id);
   else if (opts.session.mode === "fork") args.push("--resume", opts.session.resumeId, "--fork-session");
   else args.push("--no-session-persistence");
-  args.push(...opts.extraArgs);
+  args.push(...opts.userArgs);
   return args;
 }
 
-/** Web tools would otherwise prompt and be denied; approve the ones the settings enabled. */
-function approved(tools: string[]): string[] {
-  const list = tools.filter((t) => APPROVABLE.has(t));
-  return list.length ? ["--allowedTools", list.join(",")] : [];
-}
+function runOnce<T>(o: RunAgentOptions<T>, session: AgentSession): Promise<RunAgentResult<T>> {
+  const config = loadConfig();
+  const cfg = config.claude;
+  const timeoutSec = cfg.timeoutSec;
 
-function killTree(pid: number | undefined) {
-  if (!pid) return;
-  try {
-    if (process.platform === "win32") {
-      spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
-    } else {
-      process.kill(pid, "SIGKILL");
-    }
-  } catch {}
-}
-
-function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<RunClaudeResult<T>> {
-  const cfg = loadConfig().claude;
-  const model = process.env.MFM_CLAUDE_MODEL || o.model || cfg.model;
-  const effort = o.effort || cfg.effort;
-  const timeoutSec = o.timeoutSec ?? cfg.timeoutSec;
-  const args = buildArgs({
-    model,
-    effort,
-    tools: o.tools,
-    schemaJson: jsonSchemaFor(o.schema),
-    appendSystemPrompt: o.appendSystemPrompt,
-    session,
-    extraArgs: cfg.extraArgs,
-  });
-
-  return new Promise<RunClaudeResult<T>>((resolve, reject) => {
+  return new Promise<RunAgentResult<T>>((resolve, reject) => {
     if (o.signal?.aborted) {
-      reject(new ClaudeRunError("aborted", "aborted"));
+      reject(new AgentRunError("aborted", "aborted"));
       return;
     }
+    let userArgs: string[];
+    try {
+      userArgs = buildUserArgs(commandOptionsOf(config));
+    } catch (err) {
+      reject(new AgentRunError(`设置里的命令参数有误：${(err as Error).message}`, "spawn"));
+      return;
+    }
+    const args = buildArgs({
+      schemaJson: jsonSchemaFor(o.schema),
+      appendSystemPrompt: o.appendSystemPrompt,
+      session,
+      userArgs,
+    });
     let settled = false;
-    let sessionId = session.mode === "new" ? session.id : "";
+    let rawSessionId = session.mode === "new" || session.mode === "resume" ? session.id : "";
     let stdoutBuf = "";
     let stderr = "";
     let result: Record<string, unknown> | null = null;
@@ -181,19 +122,19 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
       env: { ...process.env },
     });
 
-    const fail = (msg: string, reason: ClaudeRunError["reason"]) => {
+    const fail = (msg: string, reason: AgentRunError["reason"]) => {
       if (settled) return;
       settled = true;
       cleanup();
       const tail = stderr.trim().slice(-STDERR_TAIL);
-      reject(new ClaudeRunError(tail ? `${msg}\n${tail}` : msg, reason));
+      reject(new AgentRunError(tail ? `${msg}\n${tail}` : msg, reason));
     };
 
     let exited = false;
     let killing = false;
     child.once("close", () => (exited = true));
     /** kill the process tree, then fail once it has exited (so its cwd is released), capped at 5s */
-    const killAndFail = (msg: string, reason: ClaudeRunError["reason"]) => {
+    const killAndFail = (msg: string, reason: AgentRunError["reason"]) => {
       if (killing || settled) return;
       killing = true;
       killTree(child.pid);
@@ -215,6 +156,7 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
 
     function cleanup() {
       clearTimeout(timer);
+      clearTimeout(draftTimer);
       o.signal?.removeEventListener("abort", onAbort);
     }
 
@@ -222,6 +164,46 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
       try {
         o.onEvent?.(e);
       } catch {}
+    };
+
+    // The structured output arrives as the input of a tool call, a fragment of JSON at a time. The
+    // streamed field's text is read out of what has arrived so far and reported as it grows.
+    let outputBlock = -1;
+    let outputJson = "";
+    let drafted = 0;
+    let draftTimer: ReturnType<typeof setTimeout> | undefined;
+    const flushDraft = () => {
+      clearTimeout(draftTimer);
+      draftTimer = undefined;
+      if (!o.streamField) return;
+      const text = partialStringField(outputJson, o.streamField);
+      if (text === null || text.length <= drafted) return;
+      emit({ type: "draft", text: text.slice(drafted) });
+      drafted = text.length;
+    };
+    const handleStreamEvent = (event: Record<string, unknown>) => {
+      const index = typeof event.index === "number" ? event.index : -1;
+      if (event.type === "message_start") {
+        // Block indexes start over with every message.
+        flushDraft();
+        outputBlock = -1;
+      } else if (event.type === "content_block_start") {
+        const block = event.content_block as { type?: string; name?: string } | undefined;
+        if (block?.type !== "tool_use" || block.name !== OUTPUT_TOOL) return;
+        // A second answer (after one the schema rejected) replaces the first.
+        if (drafted > 0) emit({ type: "draft", text: "", reset: true });
+        outputBlock = index;
+        outputJson = "";
+        drafted = 0;
+      } else if (event.type === "content_block_delta" && index === outputBlock) {
+        const delta = event.delta as { type?: string; partial_json?: string } | undefined;
+        if (delta?.type !== "input_json_delta" || typeof delta.partial_json !== "string") return;
+        outputJson += delta.partial_json;
+        draftTimer ??= setTimeout(flushDraft, DRAFT_INTERVAL_MS);
+      } else if (event.type === "content_block_stop" && index === outputBlock) {
+        flushDraft();
+        outputBlock = -1;
+      }
     };
 
     const handleLine = (line: string) => {
@@ -233,10 +215,13 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
       } catch {
         return; // non-JSON noise
       }
-      if (typeof msg.session_id === "string" && msg.session_id) sessionId = msg.session_id;
+      if (typeof msg.session_id === "string" && msg.session_id) rawSessionId = msg.session_id;
       switch (msg.type) {
         case "system":
-          if (msg.subtype === "init") emit({ type: "activity", text: `${model} · 已启动` });
+          if (msg.subtype === "init") {
+            const model = typeof msg.model === "string" ? msg.model : "Claude";
+            emit({ type: "activity", text: `${model} · 已启动` });
+          }
           break;
         case "assistant": {
           const message = msg.message as { content?: unknown } | undefined;
@@ -246,7 +231,7 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
               lastText = b.text;
               emit({ type: "delta", text: b.text });
             } else if (b.type === "tool_use" && typeof b.name === "string") {
-              if (b.name === "StructuredOutput") continue;
+              if (b.name === OUTPUT_TOOL) continue;
               emit({
                 type: "activity",
                 text: describeTool(o.cwd, b.name, (b.input as Record<string, unknown>) ?? {}),
@@ -257,6 +242,12 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
           }
           break;
         }
+        case "stream_event":
+          // Only the main conversation writes the answer; a subagent's stream is not it.
+          if (o.streamField && !msg.parent_tool_use_id && msg.event && typeof msg.event === "object") {
+            handleStreamEvent(msg.event as Record<string, unknown>);
+          }
+          break;
         case "result":
           result = msg;
           break;
@@ -283,6 +274,7 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
     child.on("close", (code) => {
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       stdoutBuf = "";
+      flushDraft();
       if (settled || killing) return;
       const r = result as Record<string, unknown> | null;
       if (!r) {
@@ -302,7 +294,10 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
       }
       settled = true;
       cleanup();
-      resolve({ output: parsed.data, sessionId });
+      resolve({
+        output: parsed.data,
+        sessionId: rawSessionId ? encodeSessionId("claude", rawSessionId) : "",
+      });
     });
 
     child.stdin.on("error", () => {}); // EPIPE if the process dies early
@@ -312,17 +307,25 @@ function runOnce<T>(o: RunClaudeOptions<T>, session: ClaudeSession): Promise<Run
 
 /**
  * Run `claude -p` with a structured-output schema.
- * Forked sessions fall back once to a fresh, session-less run (prompts carry enough context).
+ * Forked/resumed sessions fall back once to a fresh, session-less run (prompts carry enough context).
  */
-export async function runClaude<T>(opts: RunClaudeOptions<T>): Promise<RunClaudeResult<T>> {
+export async function runClaude<T>(opts: RunAgentOptions<T>): Promise<RunAgentResult<T>> {
+  const normalized = normalizeSessionFor("claude", opts.session);
   try {
-    return await runOnce(opts, opts.session);
+    return await runOnce(opts, normalized);
   } catch (err) {
-    const reason = err instanceof ClaudeRunError ? err.reason : "exit";
-    if (opts.session.mode !== "fork" || reason === "aborted" || reason === "timeout" || opts.signal?.aborted) {
+    const reason = err instanceof AgentRunError ? err.reason : "exit";
+    if (
+      (normalized.mode !== "fork" && normalized.mode !== "resume") ||
+      reason === "aborted" ||
+      reason === "timeout" ||
+      opts.signal?.aborted
+    ) {
       throw err;
     }
     opts.onEvent?.({ type: "activity", text: "会话恢复失败，重试中…" });
+    // Whatever the failed attempt had written is not the answer.
+    if (opts.streamField) opts.onEvent?.({ type: "draft", text: "", reset: true });
     return await runOnce(opts, { mode: "none" });
   }
 }

@@ -37,31 +37,21 @@ export const nodes = sqliteTable(
     mapId: text("map_id")
       .notNull()
       .references(() => maps.id, { onDelete: "cascade" }),
+    /** the node this one builds on (its direct prerequisite); null for the root, which is the map's title */
     parentId: text("parent_id"),
     title: text("title").notNull(),
     summary: text("summary").notNull().default(""),
     order: integer("order").notNull(),
     depth: integer("depth").notNull(),
-    state: text("state", { enum: ["hidden", "revealed", "learned"] }).notNull(),
-    complexity: integer("complexity").notNull().default(0),
+    state: text("state", { enum: ["hidden", "revealed"] }).notNull(),
+    /** levels of the node's lesson: 1..3, 0 for the root */
+    levels: integer("levels").notNull().default(1),
+    /** levels finished */
+    stars: integer("stars").notNull().default(0),
+    quizPassed: integer("quiz_passed", { mode: "boolean" }).notNull().default(false),
     createdAt: integer("created_at").notNull(),
   },
   (t) => [index("nodes_map").on(t.mapId)],
-);
-
-export const edges = sqliteTable(
-  "edges",
-  {
-    id: text("id").primaryKey(),
-    mapId: text("map_id")
-      .notNull()
-      .references(() => maps.id, { onDelete: "cascade" }),
-    source: text("source").notNull(),
-    target: text("target").notNull(),
-    kind: text("kind", { enum: ["tree", "relation"] }).notNull(),
-    label: text("label"),
-  },
-  (t) => [index("edges_map").on(t.mapId)],
 );
 
 export const contents = sqliteTable(
@@ -72,7 +62,9 @@ export const contents = sqliteTable(
       .notNull()
       .references(() => maps.id, { onDelete: "cascade" }),
     nodeId: text("node_id").notNull(),
-    kind: text("kind", { enum: ["explanation", "interactive", "animation"] }).notNull(),
+    kind: text("kind", { enum: ["explanation", "interactive", "animation", "quiz"] }).notNull(),
+    /** lesson level of an explanation; null for answers, the root's overview and everything else */
+    level: integer("level"),
     title: text("title").notNull(),
     body: text("body").notNull(),
     createdAt: integer("created_at").notNull(),
@@ -88,7 +80,9 @@ export const jobs = sqliteTable(
       .notNull()
       .references(() => maps.id, { onDelete: "cascade" }),
     nodeId: text("node_id"),
-    kind: text("kind", { enum: ["outline", "explain", "expand", "visualize"] }).notNull(),
+    kind: text("kind", { enum: ["outline", "explain", "expand", "visualize", "quiz"] }).notNull(),
+    /** for an explain job: the lesson level being written; null otherwise */
+    level: integer("level"),
     status: text("status", { enum: ["running", "done", "error"] }).notNull(),
     error: text("error"),
     createdAt: integer("created_at").notNull(),

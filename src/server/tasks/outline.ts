@@ -1,21 +1,23 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
-import { outlineOutput, type MapMode } from "@/lib/contracts";
+import { auditOutput, MAX_LEVELS, outlineOutput, type MapMode } from "@/lib/contracts";
+import { enforceDependencies } from "@/lib/dependency";
+import { AgentRunError } from "../agent/runner";
 import { getDb } from "../db/client";
-import { edges, maps, nodes } from "../db/schema";
+import { maps, nodes } from "../db/schema";
 import type { Emit } from "../jobs";
 import { clearMapStructure, getMapRow } from "../maps";
-import { materialPaths, orNone, orderTree, runPrompt } from "./common";
+import { AUDIT_ROUNDS, materialPaths, orNone, orderTree, runPrompt, treeWithKeys } from "./common";
 
 export async function runOutline(mapId: string, emit: Emit, signal?: AbortSignal): Promise<void> {
   const db = getDb();
   const map = await getMapRow(mapId);
   const mats = await materialPaths(mapId);
-  const sessionId = randomUUID();
+  const initialSessionId = randomUUID();
 
   try {
-    const { output } = await runPrompt({
+    const { output, sessionId: returnedSessionId } = await runPrompt({
       name: "outline",
       mapId,
       vars: {
@@ -25,11 +27,11 @@ export async function runOutline(mapId: string, emit: Emit, signal?: AbortSignal
         materials: mats.length ? mats.join("\n") : "none",
       },
       schema: outlineOutput,
-      session: { mode: "new", id: sessionId },
-      hasMaterials: mats.length > 0,
+      session: { mode: "new", id: initialSessionId },
       emit,
       signal,
     });
+    const sessionId = returnedSessionId || initialSessionId;
 
     // unique keys
     const seen = new Set<string>();
@@ -40,15 +42,75 @@ export async function runOutline(mapId: string, emit: Emit, signal?: AbortSignal
       return { ...n, key };
     });
 
-    // single root: the parentless node with the lowest order (or simply the lowest order)
-    const byOrder = [...raw].sort((a, b) => a.order - b.order);
-    const root = byOrder.find((n) => n.parentKey === null) ?? byOrder[0];
-    const items = raw.map((n) => ({
+    // Single root (the topic's title); the list position is the learning order.
+    const root = raw.find((n) => n.parentKey === null) ?? raw[0];
+    const listed = raw.map((n, i) => ({
       ...n,
       parentKey: n.key === root.key ? null : n.parentKey,
-      rank: n.key === root.key ? -1 : n.order,
+      rank: n.key === root.key ? -1 : i,
     }));
-    const ordered = orderTree(items, () => false, root.key);
+    const placed = orderTree(listed, () => false, root.key);
+    const requires = new Map(placed.map((n) => [n.key, new Set(n.requires)]));
+
+    /**
+     * The map's rule: whatever a node builds on is one of its ancestors. Starting from the tree Claude
+     * drew, move branches until every stated requirement holds.
+     */
+    const arrange = (tighten: boolean) => {
+      const { parentOf } = enforceDependencies(
+        placed.map((n) => ({ key: n.key, parent: n.resolvedParent, requires: [...requires.get(n.key)!] })),
+        root.key,
+        { tighten },
+      );
+      return orderTree(
+        placed.map((n) => ({ ...n, parentKey: parentOf.get(n.key) ?? null })),
+        () => false,
+        root.key,
+      );
+    };
+
+    // Stated requirements can be incomplete: a node may lean on an ancestor without saying so. So the
+    // tree is tightened only as a proposal, which Claude audits; whatever it finds missing is added and
+    // the tree arranged again. If the audit cannot run, the untightened tree (Claude's own chains) stands.
+    let ordered = arrange(false);
+    try {
+      for (let round = 0; round < AUDIT_ROUNDS; round++) {
+        const proposal = arrange(true);
+        const { output: audit } = await runPrompt({
+          name: "audit",
+          mapId,
+          vars: {
+            tree: treeWithKeys(
+              proposal.map((n) => ({ key: n.key, title: n.title, parent: n.resolvedParent })),
+              root.key,
+            ),
+          },
+          schema: auditOutput,
+          session: { mode: "resume", id: sessionId },
+          emit,
+          signal,
+        });
+        let added = 0;
+        for (const m of audit.missing) {
+          const own = requires.get(m.key);
+          if (!own || m.key === root.key) continue;
+          for (const r of m.requires) {
+            if (r === m.key || r === root.key || !requires.has(r) || own.has(r)) continue;
+            own.add(r);
+            added++;
+          }
+        }
+        ordered = arrange(true);
+        if (added === 0) break;
+        emit({ type: "activity", text: `+${added} dependencies` });
+      }
+    } catch (err) {
+      if (signal?.aborted || (err instanceof AgentRunError && (err.reason === "aborted" || err.reason === "timeout"))) {
+        throw err;
+      }
+      console.error(`[mfm] outline audit skipped for ${mapId}:`, err instanceof Error ? err.message : err);
+      ordered = arrange(false);
+    }
 
     const now = Date.now();
     const idOf = new Map(ordered.map((n) => [n.key, nanoid()]));
@@ -65,30 +127,16 @@ export async function runOutline(mapId: string, emit: Emit, signal?: AbortSignal
       summary: n.summary.trim(),
       order: i,
       depth: depthOf.get(n.key)!,
+      // progressive: the title and the first thing to learn; the rest unlocks as the learner goes
       state: mode === "full" || i <= 1 ? "revealed" : "hidden",
-      complexity: Math.max(0, Math.min(3, n.complexity)),
+      // the root is the map's title: nothing to learn, so no levels
+      levels: n.resolvedParent ? Math.max(1, Math.min(MAX_LEVELS, n.levels)) : 0,
       createdAt: now,
     }));
-
-    const edgeRows: (typeof edges.$inferInsert)[] = [];
-    for (const n of nodeRows) {
-      if (n.parentId) {
-        edgeRows.push({ id: nanoid(), mapId, source: n.parentId, target: n.id, kind: "tree", label: null });
-      }
-    }
-    const relSeen = new Set<string>();
-    for (const r of output.relations) {
-      const s = idOf.get(r.from);
-      const t = idOf.get(r.to);
-      if (!s || !t || s === t || relSeen.has(`${s}>${t}`)) continue;
-      relSeen.add(`${s}>${t}`);
-      edgeRows.push({ id: nanoid(), mapId, source: s, target: t, kind: "relation", label: r.label.trim() || null });
-    }
 
     await clearMapStructure(mapId);
     await db.batch([
       db.insert(nodes).values(nodeRows),
-      ...(edgeRows.length ? [db.insert(edges).values(edgeRows)] : []),
       db
         .update(maps)
         .set({ title: output.title.trim() || map.title, status: "ready", claudeSessionId: sessionId, updatedAt: Date.now() })

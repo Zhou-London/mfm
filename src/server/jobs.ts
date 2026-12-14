@@ -16,6 +16,8 @@ interface LiveJob {
   settled: Promise<void>;
   abort: AbortController;
   buffer: JobEvent[];
+  /** The content being written, so far. Kept apart from the buffer: it arrives in hundreds of pieces. */
+  draft: string;
   listeners: Set<Listener>;
   finished: boolean;
 }
@@ -23,7 +25,12 @@ interface LiveJob {
 const g = globalThis as unknown as { __mfmJobs?: Map<string, LiveJob> };
 const live: Map<string, LiveJob> = (g.__mfmJobs ??= new Map());
 
-export type Emit = (e: { type: "activity"; text: string } | { type: "delta"; text: string }) => void;
+export type Emit = (
+  e:
+    | { type: "activity"; text: string }
+    | { type: "delta"; text: string }
+    | { type: "draft"; text: string; reset?: boolean },
+) => void;
 
 type JobRow = typeof jobs.$inferSelect;
 
@@ -33,6 +40,7 @@ export function toJobDTO(r: JobRow): JobDTO {
     mapId: r.mapId,
     nodeId: r.nodeId,
     kind: r.kind,
+    level: r.level,
     status: r.status,
     error: r.error,
     createdAt: r.createdAt,
@@ -57,11 +65,15 @@ export async function runningJobsForMap(mapId: string): Promise<JobDTO[]> {
 function publish(jobId: string, e: JobEvent) {
   const lj = live.get(jobId);
   if (!lj) return;
-  lj.buffer.push(e);
-  if (lj.buffer.length > BUFFER_MAX) {
-    // keep the first status event so late subscribers still learn the job identity
-    const head = lj.buffer[0]?.type === "status" ? [lj.buffer[0]] : [];
-    lj.buffer = [...head, ...lj.buffer.slice(-(BUFFER_MAX - head.length))];
+  if (e.type === "draft") {
+    lj.draft = e.reset ? e.text : lj.draft + e.text;
+  } else {
+    lj.buffer.push(e);
+    if (lj.buffer.length > BUFFER_MAX) {
+      // keep the first status event so late subscribers still learn the job identity
+      const head = lj.buffer[0]?.type === "status" ? [lj.buffer[0]] : [];
+      lj.buffer = [...head, ...lj.buffer.slice(-(BUFFER_MAX - head.length))];
+    }
   }
   for (const l of lj.listeners) {
     try {
@@ -74,6 +86,8 @@ export interface StartJobInput {
   kind: JobKind;
   mapId: string;
   nodeId: string | null;
+  /** for an explain job: the lesson level being written */
+  level?: number;
   /**
    * Request parameters that make two jobs of the same (kind, mapId, nodeId) equivalent,
    * e.g. the follow-up question or the visualization kind + hint. Defaults to "".
@@ -112,6 +126,7 @@ export async function startJob(input: StartJobInput, fn: (emit: Emit, signal: Ab
     mapId: input.mapId,
     nodeId: input.nodeId,
     kind: input.kind,
+    level: input.level ?? null,
     status: "running",
     error: null,
     createdAt: Date.now(),
@@ -122,7 +137,16 @@ export async function startJob(input: StartJobInput, fn: (emit: Emit, signal: Ab
   const abort = new AbortController();
   let markSettled = () => {};
   const settled = new Promise<void>((r) => (markSettled = r));
-  live.set(row.id, { mapId: row.mapId, dedupeKey, abort, settled, buffer: [], listeners: new Set(), finished: false });
+  live.set(row.id, {
+    mapId: row.mapId,
+    dedupeKey,
+    abort,
+    settled,
+    buffer: [],
+    draft: "",
+    listeners: new Set(),
+    finished: false,
+  });
   publish(row.id, { type: "status", job: dto });
 
   const emit: Emit = (e) => publish(row.id, e);
@@ -147,6 +171,7 @@ export async function startJob(input: StartJobInput, fn: (emit: Emit, signal: Ab
     const lj = live.get(row.id);
     if (lj) {
       lj.finished = true;
+      lj.draft = "";
       lj.listeners.clear();
     }
     markSettled();
@@ -158,7 +183,8 @@ export async function startJob(input: StartJobInput, fn: (emit: Emit, signal: Ab
 
 /**
  * Subscribe to a job's events. Returns the buffered events (replay) and an unsubscribe function,
- * or null if the job is not live in this process.
+ * or null if the job is not live in this process. The replay ends with the draft written so far, as
+ * one event, so a late subscriber catches up with the text.
  */
 export function subscribeJob(
   jobId: string,
@@ -166,7 +192,8 @@ export function subscribeJob(
 ): { replay: JobEvent[]; finished: boolean; unsubscribe: () => void } | null {
   const lj = live.get(jobId);
   if (!lj) return null;
-  const replay = [...lj.buffer];
+  const replay: JobEvent[] = [...lj.buffer];
+  if (lj.draft) replay.push({ type: "draft", text: lj.draft, reset: true });
   if (!lj.finished) lj.listeners.add(listener);
   return { replay, finished: lj.finished, unsubscribe: () => lj.listeners.delete(listener) };
 }

@@ -7,7 +7,7 @@ import type {
   MapDetail,
   MapMode,
   NodeDTO,
-  NodeState,
+  PatchNodeBody,
 } from "@/lib/contracts";
 
 export class ApiError extends Error {
@@ -68,13 +68,14 @@ export const api = {
     request<{ jobId: string }>(`${keys.map(mapId)}/regenerate`, json("POST")),
   reveal: (mapId: string, scope: "next" | "all") =>
     request<{ revealed: string[] }>(`${keys.map(mapId)}/reveal`, json("POST", { scope })),
-  setNodeState: (mapId: string, nodeId: string, state: NodeState) =>
-    request<{ node: NodeDTO; revealed: string[] }>(node(mapId, nodeId), json("PATCH", { state })),
-  explain: (mapId: string, nodeId: string, question?: string) =>
-    request<{ jobId: string }>(
-      `${node(mapId, nodeId)}/explain`,
-      json("POST", question ? { question } : {}),
-    ),
+  /** Set a node's stars (one more, or fewer), or record that its quiz was passed. */
+  setProgress: (mapId: string, nodeId: string, body: PatchNodeBody) =>
+    request<{ node: NodeDTO; revealed: string[] }>(node(mapId, nodeId), json("PATCH", body)),
+  /** Write a level of the node's lesson, or answer a question about it; neither = the root's overview. */
+  explain: (mapId: string, nodeId: string, what: { level?: number; question?: string } = {}) =>
+    request<{ jobId: string }>(`${node(mapId, nodeId)}/explain`, json("POST", what)),
+  quiz: (mapId: string, nodeId: string) =>
+    request<{ jobId: string }>(`${node(mapId, nodeId)}/quiz`, json("POST")),
   expand: (mapId: string, nodeId: string) =>
     request<{ jobId: string }>(`${node(mapId, nodeId)}/expand`, json("POST")),
   visualize: (mapId: string, nodeId: string, kind: "interactive" | "animation", hint?: string) =>

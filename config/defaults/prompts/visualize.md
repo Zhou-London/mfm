@@ -10,7 +10,7 @@ vars:
     - The iframe size is controlled by the host (a side panel, sometimes fullscreen); it can be narrow (~360px) or wide. The page must fill the viewport exactly (`html, body { margin:0; height:100%; overflow:hidden }` or a scrollable layout that never overflows horizontally) and react to `resize` (update canvas size, camera aspect and renderer size).
     - Colour scheme: support both light and dark via `prefers-color-scheme`; use neutral backgrounds and one or two accent colours with good contrast.
 ---
-Create a {{kind}} visualization that helps a learner understand one concept from their mind map.
+Create a {{kind}} visualization that helps a learner understand one node of their map. The map is a dependency tree: `path` runs from the map's title down to this node, and everything on it before the node is what the learner already knows.
 
 <topic>{{topic}}</topic>
 <goal>{{goal}}</goal>

@@ -8,6 +8,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { useSWRConfig } from "swr";
@@ -19,6 +20,8 @@ export interface TrackedJob {
   id: string;
   kind: JobKind;
   nodeId: string | null;
+  /** for an explain job: the lesson level being written; null or absent otherwise */
+  level?: number | null;
 }
 
 interface JobsContextValue {
@@ -44,6 +47,35 @@ export function useNodeJobs(nodeId: string | null) {
   }, [jobs, lines, nodeId]);
 }
 
+/* ---------- Drafts ---------- */
+
+// What a job is writing changes many times a second, and only the view showing it should re-render:
+// so drafts live outside React state, keyed by job id.
+const drafts = new Map<string, string>();
+const draftListeners = new Set<() => void>();
+
+function setDraft(jobId: string, text: string | null) {
+  if (text === null) drafts.delete(jobId);
+  else drafts.set(jobId, text);
+  draftListeners.forEach((l) => l());
+}
+
+const subscribeDrafts = (listener: () => void) => {
+  draftListeners.add(listener);
+  return () => draftListeners.delete(listener);
+};
+
+/** The content a running job has written so far ("" before it starts writing, or for no job). */
+export function useJobDraft(jobId: string | null | undefined): string {
+  return useSyncExternalStore(
+    subscribeDrafts,
+    () => (jobId ? (drafts.get(jobId) ?? "") : ""),
+    () => "",
+  );
+}
+
+/* ---------- Provider ---------- */
+
 interface Props {
   mapId: string;
   activeJobs: JobDTO[];
@@ -60,7 +92,7 @@ export function JobsProvider({ mapId, activeJobs, onFinish, children }: Props) {
   const jobs = useMemo(() => {
     const all = new Map<string, TrackedJob>();
     for (const j of activeJobs)
-      if (j.status === "running") all.set(j.id, { id: j.id, kind: j.kind, nodeId: j.nodeId });
+      if (j.status === "running") all.set(j.id, { id: j.id, kind: j.kind, nodeId: j.nodeId, level: j.level });
     for (const j of local) all.set(j.id, j);
     return [...all.values()].filter((j) => !finished.has(j.id));
   }, [activeJobs, local, finished]);
@@ -80,7 +112,14 @@ export function JobsProvider({ mapId, activeJobs, onFinish, children }: Props) {
   }, []);
 
   const finish = useCallback(
-    (job: TrackedJob, ok: boolean, message?: string) => {
+    async (job: TrackedJob, ok: boolean, message?: string) => {
+      if (!ok) toast.danger(message || "生成失败");
+      // The job, with what it wrote, stays on screen until its result has been fetched: the draft turns
+      // into the saved content with no empty state in between. Contents first — refetching the map is
+      // what drops a job that was running when the page loaded.
+      if (job.nodeId) await mutate(keys.contents(mapId, job.nodeId)).catch(() => {});
+      await mutate(keys.map(mapId)).catch(() => {});
+      void mutate(keys.maps);
       setFinished((prev) => new Set(prev).add(job.id));
       setLocal((prev) => prev.filter((p) => p.id !== job.id));
       setLines((prev) => {
@@ -88,10 +127,7 @@ export function JobsProvider({ mapId, activeJobs, onFinish, children }: Props) {
         delete next[job.id];
         return next;
       });
-      void mutate(keys.map(mapId));
-      void mutate(keys.maps);
-      if (job.nodeId) void mutate(keys.contents(mapId, job.nodeId));
-      if (!ok) toast.danger(message || "生成失败");
+      setDraft(job.id, null);
       onFinish?.(job, ok);
     },
     [mapId, mutate, onFinish],
@@ -119,8 +155,9 @@ function JobWatcher({
   onFinish: (job: TrackedJob, ok: boolean, message?: string) => void;
 }) {
   const { lines } = useJobEvents(job.id, {
-    onDone: () => onFinish(job, true),
-    onError: (_job, message) => onFinish(job, false, message),
+    onDone: () => void onFinish(job, true),
+    onError: (_job, message) => void onFinish(job, false, message),
+    onDraft: (text) => setDraft(job.id, text),
   });
 
   useEffect(() => {

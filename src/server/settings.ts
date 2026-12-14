@@ -1,8 +1,22 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ZodError } from "zod";
-import { EFFORTS, type PromptDTO, type PromptName, type SettingsBody, type SettingsDTO } from "@/lib/contracts";
-import { CONFIG_FILE, DEFAULT_PROMPTS_DIR, loadConfig, parsePrompt, promptFile } from "./config";
+import { buildAgyUserArgs, buildUserArgs, DEFAULT_AGY_OPTIONS, DEFAULT_OPTIONS } from "@/lib/command";
+import {
+  type PromptDTO,
+  type PromptName,
+  type SettingsBody,
+  type SettingsDTO,
+} from "@/lib/contracts";
+import {
+  agyCommandOptionsOf,
+  commandOptionsOf,
+  CONFIG_FILE,
+  DEFAULT_PROMPTS_DIR,
+  loadConfig,
+  parsePrompt,
+  promptFile,
+} from "./config";
 import { HttpError } from "./maps";
 
 /** Write via a temp file so a crash never leaves a half-written config behind. */
@@ -15,20 +29,18 @@ function writeAtomic(file: string, text: string) {
 
 export function getSettings(): SettingsDTO {
   const cfg = loadConfig();
-  const { bin, effort, timeoutSec } = cfg.claude;
-  // loadConfig applies MFM_CLAUDE_MODEL; show the configured value and report the override separately.
-  const envModel = process.env.MFM_CLAUDE_MODEL || null;
-  const model = envModel ? configuredModel() : cfg.claude.model;
-  // Hand-edited values outside the form's range are shown (and saved back) clamped, so saves never fail on them.
   return {
-    claude: {
-      bin,
-      model,
-      effort: (EFFORTS as readonly string[]).includes(effort) ? (effort as SettingsDTO["claude"]["effort"]) : "medium",
-      timeoutSec: Math.min(7200, Math.max(30, Math.round(timeoutSec))),
+    agent: cfg.agent,
+    claude: commandOptionsOf(cfg),
+    agy: agyCommandOptionsOf(cfg),
+    bins: {
+      claude: cfg.claude.bin,
+      agy: cfg.agy.bin,
     },
-    permissions: cfg.permissions,
-    envModel,
+    defaults: {
+      claude: DEFAULT_OPTIONS,
+      agy: DEFAULT_AGY_OPTIONS,
+    },
   };
 }
 
@@ -38,23 +50,24 @@ function readRaw(): Record<string, unknown> {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
 }
 
-function configuredModel(): string {
-  const claude = readRaw().claude as { model?: unknown } | undefined;
-  return typeof claude?.model === "string" ? claude.model : "sonnet";
-}
-
-/** Merge the editable fields into the config file, keeping everything else (dataDir, extraArgs, …). */
+/** Store the selected agent and both sets of command options (checked the way the runners build them), keeping the rest of the file. */
 export function saveSettings(body: SettingsBody): SettingsDTO {
+  try {
+    buildUserArgs(body.claude);
+    buildAgyUserArgs(body.agy);
+  } catch (err) {
+    throw new HttpError(400, (err as Error).message);
+  }
   const raw = readRaw();
   const claude = (raw.claude && typeof raw.claude === "object" ? raw.claude : {}) as Record<string, unknown>;
-  const permissions = (raw.permissions && typeof raw.permissions === "object" ? raw.permissions : {}) as Record<
-    string,
-    unknown
-  >;
+  const agy = (raw.agy && typeof raw.agy === "object" ? raw.agy : {}) as Record<string, unknown>;
+  delete claude.args;
+  delete agy.args;
   const next = {
     ...raw,
-    claude: { ...claude, ...body.claude },
-    permissions: { ...permissions, ...body.permissions },
+    agent: body.agent,
+    claude: { ...claude, options: body.claude },
+    agy: { ...agy, options: body.agy },
   };
   writeAtomic(CONFIG_FILE, `${JSON.stringify(next, null, 2)}\n`);
   return getSettings();
@@ -82,7 +95,12 @@ export function savePrompt(name: PromptName, source: string): PromptDTO {
   try {
     parsePrompt(source);
   } catch (err) {
-    const detail = err instanceof ZodError ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ") : err instanceof Error ? err.message : String(err);
+    const detail =
+      err instanceof ZodError
+        ? err.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")
+        : err instanceof Error
+          ? err.message
+          : String(err);
     throw new HttpError(400, `front matter: ${detail}`);
   }
   const text = source.replace(/\r\n/g, "\n");

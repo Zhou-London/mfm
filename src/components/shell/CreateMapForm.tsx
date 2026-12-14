@@ -4,16 +4,15 @@ import {
   Button,
   Input,
   Spinner,
+  Switch,
   Tag,
   TagGroup,
   TextArea,
   TextField,
-  ToggleButton,
-  ToggleButtonGroup,
   Tooltip,
   toast,
 } from "@heroui/react";
-import { EyeOff, Network, Paperclip, Sparkles } from "lucide-react";
+import { Paperclip, Sparkles } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { useRef, useState, type FormEvent } from "react";
 import { useSWRConfig } from "swr";
@@ -127,30 +126,18 @@ export function CreateMapForm({ onCreated }: Props) {
           <Tooltip.Content>附加资料</Tooltip.Content>
         </Tooltip>
 
-        <ToggleButtonGroup
-          disallowEmptySelection
-          aria-label="展开方式"
-          selectedKeys={[mode]}
-          selectionMode="single"
-          onSelectionChange={(keys) => {
-            const next = [...keys][0];
-            if (next) setMode(next as MapMode);
-          }}
+        <Switch
+          isSelected={mode === "progressive"}
+          size="sm"
+          onChange={(on) => setMode(on ? "progressive" : "full")}
         >
-          <Tooltip delay={300}>
-            <ToggleButton isIconOnly aria-label="渐进展开" id="progressive">
-              <EyeOff className="size-4" />
-            </ToggleButton>
-            <Tooltip.Content>渐进展开</Tooltip.Content>
-          </Tooltip>
-          <Tooltip delay={300}>
-            <ToggleButton isIconOnly aria-label="完整导图" id="full">
-              <ToggleButtonGroup.Separator />
-              <Network className="size-4" />
-            </ToggleButton>
-            <Tooltip.Content>完整导图</Tooltip.Content>
-          </Tooltip>
-        </ToggleButtonGroup>
+          <Switch.Content>
+            <Switch.Control>
+              <Switch.Thumb />
+            </Switch.Control>
+            逐步解锁
+          </Switch.Content>
+        </Switch>
 
         <Button className="ml-auto" isDisabled={!topic.trim()} isPending={pending} type="submit">
           {({ isPending }) => (

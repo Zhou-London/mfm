@@ -1,15 +1,52 @@
 {
+  "agent": "agy",
   "claude": {
     "bin": "claude",
-    "model": "sonnet",
-    "effort": "medium",
     "timeoutSec": 900,
-    "extraArgs": []
+    "options": {
+      "model": "opus",
+      "fallbackModel": "",
+      "effort": "medium",
+      "permissionMode": "auto",
+      "permissionPrompts": "none",
+      "tools": [],
+      "allowedTools": [
+        "Read",
+        "Glob",
+        "Grep",
+        "WebSearch",
+        "WebFetch",
+        "Bash",
+        "Edit",
+        "Write"
+      ],
+      "addDir": "",
+      "maxBudgetUsd": null,
+      "strictMcpConfig": false,
+      "disableSlashCommands": false,
+      "extra": ""
+    }
   },
-  "dataDir": "data",
-  "permissions": {
-    "readMaterials": true,
-    "webSearch": false,
-    "webFetch": false
-  }
+  "agy": {
+    "bin": "agy",
+    "timeoutSec": 900,
+    "options": {
+      "model": "gemini-4-neon-medium",
+      "effort": "",
+      "agent": "",
+      "mode": "auto",
+      "toolPermission": "always-proceed",
+      "allowedPermissions": [
+        "read_url",
+        "command",
+        "write_file"
+      ],
+      "sandbox": false,
+      "dangerouslySkipPermissions": false,
+      "addDir": "",
+      "disableSlashCommands": false,
+      "extra": ""
+    }
+  },
+  "dataDir": "data"
 }

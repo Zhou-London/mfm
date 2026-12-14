@@ -1,4 +1,12 @@
 import { z } from "zod";
+import {
+  AGENT_KINDS,
+  agyCommandOptions,
+  commandOptions,
+  type AgentKind,
+  type AgyCommandOptions,
+  type CommandOptions,
+} from "@/lib/command";
 
 /* ---------- Domain enums ---------- */
 
@@ -8,19 +16,21 @@ export type MapMode = (typeof MAP_MODES)[number];
 export const MAP_STATUSES = ["generating", "ready", "error"] as const;
 export type MapStatus = (typeof MAP_STATUSES)[number];
 
-/** hidden: not yet drawn · revealed: on canvas · learned: user finished it */
-export const NODE_STATES = ["hidden", "revealed", "learned"] as const;
+/** hidden: not yet drawn · revealed: on canvas. How far a node has been learned is its stars, not its state. */
+export const NODE_STATES = ["hidden", "revealed"] as const;
 export type NodeState = (typeof NODE_STATES)[number];
 
-/** tree: parent→child · relation: cross-link between concepts */
-export const EDGE_KINDS = ["tree", "relation"] as const;
-export type EdgeKind = (typeof EDGE_KINDS)[number];
+/**
+ * A node's lesson is split into 1..MAX_LEVELS levels, each a separate text that goes deeper
+ * (1 the picture · 2 how it works · 3 the exact version). Finishing a level earns one star.
+ */
+export const MAX_LEVELS = 3;
 
-/** explanation: markdown · interactive: HTML widget · animation: HTML + Three.js */
-export const CONTENT_KINDS = ["explanation", "interactive", "animation"] as const;
+/** explanation: markdown · interactive: HTML widget · animation: HTML + Three.js · quiz: JSON (QuizOutput) */
+export const CONTENT_KINDS = ["explanation", "interactive", "animation", "quiz"] as const;
 export type ContentKind = (typeof CONTENT_KINDS)[number];
 
-export const JOB_KINDS = ["outline", "explain", "expand", "visualize"] as const;
+export const JOB_KINDS = ["outline", "explain", "expand", "visualize", "quiz"] as const;
 export type JobKind = (typeof JOB_KINDS)[number];
 
 export const JOB_STATUSES = ["running", "done", "error"] as const;
@@ -34,8 +44,11 @@ export interface MapSummary {
   topic: string;
   mode: MapMode;
   status: MapStatus;
+  /** nodes to learn — the root is the map's title and is not counted */
   nodeCount: number;
-  learnedCount: number;
+  /** stars earned across the map, out of `starTotal` (one per level of every node) */
+  stars: number;
+  starTotal: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -44,7 +57,6 @@ export interface MapDetail extends MapSummary {
   goal: string;
   materials: MaterialDTO[];
   nodes: NodeDTO[];
-  edges: EdgeDTO[];
   /** jobs with status "running" for this map */
   activeJobs: JobDTO[];
 }
@@ -56,6 +68,10 @@ export interface MaterialDTO {
   size: number;
 }
 
+/**
+ * A map is a dependency tree: `parentId` is what the node builds on, and everything a node builds on is
+ * one of its ancestors. The root (parentId null) is the topic's title, not something to learn.
+ */
 export interface NodeDTO {
   id: string;
   parentId: string | null;
@@ -65,26 +81,24 @@ export interface NodeDTO {
   order: number;
   depth: number;
   state: NodeState;
-  /** 0..3, Claude's estimate; >=2 suggests a visualization helps */
-  complexity: number;
+  /** levels of this node's lesson, 1..MAX_LEVELS (Claude's call); 0 for the root, which is not learned */
+  levels: number;
+  /** levels finished, 0..levels. All of them = gold. */
+  stars: number;
+  /** the quiz that follows the last level has been passed: gold becomes rainbow */
+  quizPassed: boolean;
   /** number of contents already generated for this node */
   contentCount: number;
-}
-
-export interface EdgeDTO {
-  id: string;
-  source: string;
-  target: string;
-  kind: EdgeKind;
-  label: string | null;
 }
 
 export interface ContentDTO {
   id: string;
   nodeId: string;
   kind: ContentKind;
+  /** for an explanation: the lesson level it is (1..levels); null for an answer to a question, or the root's overview */
+  level: number | null;
   title: string;
-  /** markdown for explanation, full HTML document for interactive/animation */
+  /** markdown for explanation, full HTML document for interactive/animation, JSON (QuizOutput) for quiz */
   body: string;
   createdAt: number;
 }
@@ -94,6 +108,8 @@ export interface JobDTO {
   mapId: string;
   nodeId: string | null;
   kind: JobKind;
+  /** for an explain job: the lesson level being written; null for an answer, an overview and every other kind */
+  level: number | null;
   status: JobStatus;
   error: string | null;
   createdAt: number;
@@ -105,8 +121,13 @@ export type JobEvent =
   | { type: "status"; job: JobDTO }
   /** human-readable activity line derived from Claude's stream (tool use, thinking) */
   | { type: "activity"; text: string }
-  /** partial assistant text, when available */
+  /** assistant text outside the structured output, when there is any */
   | { type: "delta"; text: string }
+  /**
+   * The content being written, as it is written: `text` is appended to the draft so far; with `reset`
+   * it replaces it (a late subscriber gets the whole draft so far this way, and a retry starts over).
+   */
+  | { type: "draft"; text: string; reset?: boolean }
   | { type: "done"; job: JobDTO }
   | { type: "error"; job: JobDTO; message: string };
 
@@ -124,9 +145,14 @@ export const patchMapBody = z.object({
   mode: z.enum(MAP_MODES).optional(),
 });
 
-export const patchNodeBody = z.object({
-  state: z.enum(NODE_STATES),
-});
+/** Exactly one of the two: set the stars (one more, or fewer), or record that the quiz was passed. */
+export const patchNodeBody = z
+  .object({
+    stars: z.number().int().min(0).max(MAX_LEVELS).optional(),
+    quizPassed: z.literal(true).optional(),
+  })
+  .refine((b) => (b.stars === undefined) !== (b.quizPassed === undefined), "send either stars or quizPassed");
+export type PatchNodeBody = z.infer<typeof patchNodeBody>;
 
 export const revealBody = z.object({
   /** next: reveal the next hidden node in learning order · all: reveal everything */
@@ -139,48 +165,44 @@ export const visualizeBody = z.object({
   hint: z.string().trim().max(2000).optional(),
 });
 
-export const explainBody = z.object({
-  /** follow-up question; empty = default deep explanation */
-  question: z.string().trim().max(4000).optional(),
-});
+/** A level of the node's lesson, or an answer to a question about it. Neither: the root's overview. */
+export const explainBody = z
+  .object({
+    level: z.number().int().min(1).max(MAX_LEVELS).optional(),
+    question: z.string().trim().max(4000).optional(),
+  })
+  .refine((b) => !(b.level !== undefined && b.question), "send either level or question");
+export type ExplainBody = z.infer<typeof explainBody>;
 
 /* ---------- Settings (config/mfm.config.json and config/prompts) ---------- */
 
-export const EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
-export const MODEL_ALIASES = ["sonnet", "opus", "haiku", "fable"] as const;
-
-/** Built-in Claude Code tools MFM may hand to the model. Anything else stays unavailable. */
-export const PERMISSIONS = {
-  readMaterials: ["Read", "Glob", "Grep"],
-  webSearch: ["WebSearch"],
-  webFetch: ["WebFetch"],
-} as const;
-export type PermissionKey = keyof typeof PERMISSIONS;
-
-export const permissionsSchema = z.object({
-  readMaterials: z.boolean(),
-  webSearch: z.boolean(),
-  webFetch: z.boolean(),
-});
-
-/** The part of the config the UI edits; everything else in the file is preserved. */
 export const settingsBody = z.object({
-  claude: z.object({
-    bin: z.string().trim().min(1).max(1000),
-    model: z.string().trim().min(1).max(200),
-    effort: z.enum(EFFORTS),
-    timeoutSec: z.number().int().min(30).max(7200),
-  }),
-  permissions: permissionsSchema,
+  agent: z.enum(AGENT_KINDS),
+  claude: commandOptions,
+  agy: agyCommandOptions,
 });
 export type SettingsBody = z.infer<typeof settingsBody>;
 
 export interface SettingsDTO extends SettingsBody {
-  /** MFM_CLAUDE_MODEL, which overrides the configured model when set */
-  envModel: string | null;
+  /** executables MFM starts per agent (config file only) */
+  bins: Record<AgentKind, string>;
+  defaults: {
+    claude: CommandOptions;
+    agy: AgyCommandOptions;
+  };
 }
 
-export const PROMPT_NAMES = ["system", "outline", "expand", "explain", "visualize"] as const;
+export const PROMPT_NAMES = [
+  "system",
+  "outline",
+  "audit",
+  "expand",
+  "explain",
+  "answer",
+  "overview",
+  "quiz",
+  "visualize",
+] as const;
 export type PromptName = (typeof PROMPT_NAMES)[number];
 
 export interface PromptDTO {
@@ -197,7 +219,10 @@ export const promptBody = z.object({
 
 /* ---------- Claude structured outputs (validated with zod, sent via --json-schema) ---------- */
 
-/** Node keys are Claude-local identifiers (e.g. "n1"); the server maps them to DB ids. */
+/**
+ * Node keys are Claude-local identifiers (e.g. "n1"); the server maps them to DB ids.
+ * Nodes are listed in learning order; the list position is the order.
+ */
 export const outlineOutput = z.object({
   title: z.string().min(1),
   nodes: z
@@ -205,22 +230,28 @@ export const outlineOutput = z.object({
       z.object({
         key: z.string().min(1),
         parentKey: z.string().nullable(),
+        /** keys of every node this one builds on; the server makes each of them an ancestor */
+        requires: z.array(z.string()).default([]),
         title: z.string().min(1),
         summary: z.string(),
-        order: z.number().int().min(0),
-        complexity: z.number().int().min(0).max(3),
+        /** levels of the node's lesson (the root's is ignored) */
+        levels: z.number().int().min(1).max(MAX_LEVELS),
       }),
     )
     .min(1),
-  relations: z.array(
+});
+export type OutlineOutput = z.infer<typeof outlineOutput>;
+
+/** Second look at the arranged tree: what a node builds on that is not on its path to the root. */
+export const auditOutput = z.object({
+  missing: z.array(
     z.object({
-      from: z.string(),
-      to: z.string(),
-      label: z.string(),
+      key: z.string(),
+      requires: z.array(z.string()),
     }),
   ),
 });
-export type OutlineOutput = z.infer<typeof outlineOutput>;
+export type AuditOutput = z.infer<typeof auditOutput>;
 
 export const expandOutput = z.object({
   children: z
@@ -228,21 +259,50 @@ export const expandOutput = z.object({
       z.object({
         key: z.string().min(1),
         parentKey: z.string().nullable(),
+        requires: z.array(z.string()).default([]),
         title: z.string().min(1),
         summary: z.string(),
-        complexity: z.number().int().min(0).max(3),
+        /** levels of the node's lesson (the root's is ignored) */
+        levels: z.number().int().min(1).max(MAX_LEVELS),
       }),
     )
     .min(1),
-  relations: z.array(z.object({ from: z.string(), to: z.string(), label: z.string() })),
 });
 export type ExpandOutput = z.infer<typeof expandOutput>;
 
-export const explainOutput = z.object({
+/** One level of a lesson, or the root's overview. */
+export const lessonOutput = z.object({
+  markdown: z.string().min(1),
+});
+export type LessonOutput = z.infer<typeof lessonOutput>;
+
+/** An answer to a question about a node; `title` is its tab label. */
+export const answerOutput = z.object({
   title: z.string().min(1),
   markdown: z.string().min(1),
 });
-export type ExplainOutput = z.infer<typeof explainOutput>;
+export type AnswerOutput = z.infer<typeof answerOutput>;
+
+/**
+ * The quiz that follows a node's last level: flash cards with options, checked by the app. A card
+ * whose `answer` is not an index into its `options` is dropped by the server.
+ */
+export const quizOutput = z.object({
+  cards: z
+    .array(
+      z.object({
+        question: z.string().min(1),
+        options: z.array(z.string().min(1)).min(2).max(4),
+        /** index of the right option */
+        answer: z.number().int().min(0),
+        /** shown on the back: why the right option is right */
+        explanation: z.string().min(1),
+      }),
+    )
+    .min(1),
+});
+export type QuizOutput = z.infer<typeof quizOutput>;
+export type QuizCard = QuizOutput["cards"][number];
 
 export const visualizeOutput = z.object({
   title: z.string().min(1),

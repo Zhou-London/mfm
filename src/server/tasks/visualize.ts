@@ -22,7 +22,8 @@ export async function runVisualize(
     vars: { ...ctx.vars, kind, hint: orNone(hint) },
     schema: visualizeOutput,
     session: ctx.session,
-    hasMaterials: ctx.hasMaterials,
+    // half an HTML document cannot be shown, but how much of it exists can
+    stream: "html",
     emit,
     signal,
   });

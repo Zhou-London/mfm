@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { Tier } from "@/lib/graph";
 
 export interface Rect {
   left: number;
@@ -13,6 +14,8 @@ const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 const MORPH_MS = 480;
 const CLOSE_MS = 360;
 const NODE_RADIUS = 12;
+const RANK: Record<Tier, number> = { none: 0, gold: 1, rainbow: 2 };
+const TIER_CLASS: Record<Tier, string> = { none: "", gold: "mfm-card-gold", rainbow: "mfm-card-rainbow" };
 
 /** Screen rect of a rendered map node. */
 function nodeElementRect(nodeId: string): Rect | null {
@@ -66,6 +69,8 @@ interface Props {
   layout: string;
   /** Where the node is visible (the map canvas); a node outside it is not grown from or shrunk into. */
   bounds: Rect;
+  /** The node's tier: a gold or rainbow node grows into a gold or rainbow card. */
+  tier: Tier;
   onExited: () => void;
   children: ReactNode;
 }
@@ -79,9 +84,17 @@ export function DetailCard({
   radius,
   layout,
   bounds,
+  tier,
   onExited,
   children,
 }: Props) {
+  // The card is where stars are earned: reaching gold or rainbow is celebrated here, as it happens.
+  const [shown, setShown] = useState(tier);
+  const [celebrating, setCelebrating] = useState(false);
+  if (shown !== tier) {
+    setShown(tier);
+    setCelebrating(RANK[tier] > RANK[shown]);
+  }
   const shell = useRef<HTMLElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const last = useRef<{ rect: Rect; radius: number; open: boolean; layout: string } | null>(null);
@@ -182,7 +195,7 @@ export function DetailCard({
       data-mfm-card=""
       role="dialog"
       tabIndex={-1}
-      className="fixed z-40 overflow-hidden border border-border bg-surface shadow-overlay outline-none"
+      className={`fixed z-40 overflow-hidden border border-border bg-surface shadow-overlay outline-none ${TIER_CLASS[tier]}`}
       style={{
         left: rect.left,
         top: rect.top,
@@ -205,6 +218,13 @@ export function DetailCard({
       >
         {children}
       </div>
+      {celebrating && (
+        <span
+          aria-hidden
+          className="mfm-sheen mfm-card-sheen"
+          onAnimationEnd={(e) => e.animationName === "mfm-celebration" && setCelebrating(false)}
+        />
+      )}
     </section>
   );
 }

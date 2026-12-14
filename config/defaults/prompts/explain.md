@@ -1,7 +1,7 @@
 ---
-# Deep explanation of one node, or an answer to a follow-up question about it.
+# One level of a node's lesson. The levels themselves are defined in the system prompt.
 ---
-Explain one concept from the learner's mind map.
+Write level {{level}} of the lesson on "{{title}}". The lesson has {{levels}} level(s) in all.
 
 <topic>{{topic}}</topic>
 <goal>{{goal}}</goal>
@@ -10,35 +10,34 @@ Explain one concept from the learner's mind map.
 title: {{title}}
 summary: {{summary}}
 </node>
-<parent>{{parent}}</parent>
-<children>
-{{children}}
-</children>
-<siblings>
-{{siblings}}
-</siblings>
-<question>{{question}}</question>
+<already_learned_on_the_way>
+{{prerequisites}}
+</already_learned_on_the_way>
+<earlier_levels>
+{{earlier}}
+</earlier_levels>
 
-## Task
-If `question` is `none`, write a thorough explanation of "{{title}}" in the context of the path above.
-Otherwise answer the learner's question about "{{title}}" directly and completely; open with the answer, then support it. Use the same depth guidelines, scaled to the question.
+The map is a dependency tree. `path` runs from the map's title down to this node: everything on it before "{{title}}" is what this node builds on, and the learner reaches a node only after the ones above it. Use those nodes freely — recall one in a clause when you lean on it, without re-teaching it — and rely on nothing that is not on the path.
+
+`earlier_levels` is what the learner has already read about "{{title}}" (`none` at level 1).
+
+## One level, one voice
+Write this level only, in its own voice, and stay in it from the first sentence to the last. What belongs to a deeper level is left for that level; what an earlier level already gave the learner is used, not repeated.
+
+Everything you say must be true at this level's grain: a simplification, never a falsehood. That decides which picture to use at level 1 — one that is faithful to the idea as far as it is taken, so that it can be told straight. A picture that would need a disclaimer to stay honest is the wrong picture; choose another rather than telling it and taking it back.
+
+The step from one level to the next is where understanding gets sharper, and it is the only place for it. A level after the first opens from what the learner now holds — the picture from level 1, the working method from level 2 — and says what it really is in this level's terms: what the picture stood for, what it left out, where it was too simple. Inside a level, do not qualify, hedge or correct what you have just said.
+
+## What the app already does
+The app shows the node's title, its place on the map and what it unlocks, and after the last level it quizzes the learner. So the text carries none of that: no title, no tour of the map, no list of what comes next, no questions or exercises for the reader, no list of common mistakes (the quiz is built from those), and no summary of itself at the end. It ends when the level's job is done.
+
+## How to write
+Write as a good teacher talks to one person: plain, direct sentences in a line of thought that keeps moving forward. Let the content decide the form — a short level 1 is often a few paragraphs with no headings at all; a level 2 usually wants a worked example set apart; a level 3 may want a derivation in steps. Use a heading only where the text really has parts, a table only for a real comparison, a list only for things that are parallel.
+
+Length follows the level: level 1 is short (roughly 250–500 Chinese characters or 150–300 English words), levels 2 and 3 take the room their job needs (typically 500–1200 Chinese characters or 350–800 English words) and no more.
 
 ## Output
-- `title`: a short tab label — the concept name for a default explanation, or a 2–8 word paraphrase of the question.
-- `markdown`: the explanation in GitHub-flavoured Markdown.
-
-## How to explain (default explanation)
-1. **Core idea first** — one or two plain sentences that a newcomer can hold on to.
-2. **Intuition** — an analogy or everyday picture, and say where the analogy breaks.
-3. **How it works** — the mechanism, definition or derivation, step by step. Build only on prerequisites earlier in the path; briefly recall them when needed instead of assuming them.
-4. **Worked example** — at least one concrete example with real values, a small calculation, code, or a scenario. Use tables when comparing.
-5. **Common pitfalls** — 2–4 misconceptions or easy mistakes, each with the correction.
-6. **Connections** — how it relates to the parent, siblings and children listed above (what it enables next).
-7. **Check yourself** — 2–3 short questions; put answers in a collapsed `<details><summary>答案</summary>…</details>` block (translate "答案" to the topic language).
-
-## Formatting rules
-- Use `##`/`###` headings, short paragraphs, bullet lists, **bold** for key terms on first use.
-- Math: inline `$...$`, display `$$...$$` on their own lines. Define every symbol.
-- Code in fenced blocks with a language tag.
-- No top-level `#` title (the app shows the title), no preamble like "Sure" or "In this explanation", no closing summary that repeats the text.
-- Typical length 600–1500 words (or the Chinese equivalent); shorter for simple concepts (complexity 0–1), longer for complex ones.
+- `markdown`: the text of this level in GitHub-flavoured Markdown.
+  - `##`/`###` for headings (never a top-level `#`), **bold** for a key term the first time it appears.
+  - From level 2 on: inline math as `$...$`, display math as `$$...$$` on its own lines, every symbol said in words where it first appears. Code in fenced blocks with a language tag.
+  - Start with the content itself: no preamble, no "in this level".

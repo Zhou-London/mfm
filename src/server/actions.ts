@@ -2,15 +2,18 @@ import fs from "node:fs";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
-import { createMapFields, type JobDTO, type MapDetail } from "@/lib/contracts";
+import { createMapFields, type ExplainBody, type JobDTO, type MapDetail } from "@/lib/contracts";
 import { mapDir } from "./config";
 import { getDb } from "./db/client";
 import { maps, materials } from "./db/schema";
 import { abortJobsForMap, startJob } from "./jobs";
 import { clearMapStructure, getMapDetail, getMapRow, getNodeRow, HttpError } from "./maps";
-import { runExplain } from "./tasks/explain";
+import { ensurePdfExtracted } from "./materials";
+import { closeWarmAgyForDir } from "./agy/runner";
+import { runAnswer, runLesson, runOverview } from "./tasks/explain";
 import { runExpand } from "./tasks/expand";
 import { runOutline } from "./tasks/outline";
+import { runQuiz } from "./tasks/quiz";
 import { runVisualize } from "./tasks/visualize";
 
 const MAX_FILE_BYTES = 50 * 1024 * 1024;
@@ -93,15 +96,20 @@ export async function createMap(form: FormData): Promise<{ map: MapDetail; jobId
       const name = uniqueName(matDir, sanitizeFileName(f.name), taken);
       await fs.promises.writeFile(path.join(matDir, name), Buffer.from(await f.arrayBuffer()));
       const ext = path.extname(name).toLowerCase();
+      const mime = f.type || MIME_BY_EXT[ext] || "application/octet-stream";
+      const relPath = `materials/${name}`;
       await db.insert(materials).values({
         id: nanoid(),
         mapId: id,
         name,
-        path: `materials/${name}`,
-        mime: f.type || MIME_BY_EXT[ext] || "application/octet-stream",
+        path: relPath,
+        mime,
         size: f.size,
         createdAt: Date.now(),
       });
+      if (mime === "application/pdf" || ext === ".pdf") {
+        await ensurePdfExtracted(mapDir(id), relPath);
+      }
     }
   } catch (err) {
     await db.delete(maps).where(eq(maps.id, id));
@@ -117,6 +125,7 @@ export async function regenerateMap(mapId: string): Promise<JobDTO> {
   await getMapRow(mapId);
   // Stop node jobs (and a previous outline) first so they cannot write against the cleared structure.
   await abortJobsForMap(mapId);
+  await closeWarmAgyForDir(mapDir(mapId));
   await clearMapStructure(mapId);
   await getDb()
     .update(maps)
@@ -128,13 +137,43 @@ export async function regenerateMap(mapId: string): Promise<JobDTO> {
 async function readyNode(mapId: string, nodeId: string) {
   const m = await getMapRow(mapId);
   if (m.status !== "ready") throw new HttpError(409, "map is not ready");
-  await getNodeRow(mapId, nodeId);
+  return getNodeRow(mapId, nodeId);
 }
 
-export async function startExplain(mapId: string, nodeId: string, question?: string): Promise<JobDTO> {
-  await readyNode(mapId, nodeId);
-  const q = question?.trim() || undefined;
-  return startJob({ kind: "explain", mapId, nodeId, dedupeKey: q ? `q:${q}` : "default" }, (emit, signal) => runExplain(mapId, nodeId, q, emit, signal));
+/**
+ * Write a level of a node's lesson, or answer a question about the node. The root is the map's title
+ * and has no lesson: without a question it gets its overview.
+ */
+export async function startExplain(mapId: string, nodeId: string, what: ExplainBody): Promise<JobDTO> {
+  const node = await readyNode(mapId, nodeId);
+  const question = what.question?.trim();
+  if (question) {
+    return startJob({ kind: "explain", mapId, nodeId, dedupeKey: `q:${question}` }, (emit, signal) =>
+      runAnswer(mapId, nodeId, question, emit, signal),
+    );
+  }
+  const level = what.level;
+  if (node.parentId === null) {
+    if (level !== undefined) throw new HttpError(400, "the root has no lesson levels");
+    return startJob({ kind: "explain", mapId, nodeId, dedupeKey: "overview" }, (emit, signal) =>
+      runOverview(mapId, nodeId, emit, signal),
+    );
+  }
+  if (level === undefined) throw new HttpError(400, "level or question is required");
+  if (level > node.levels) throw new HttpError(400, "this node has no such level");
+  // Levels are read in order: each one starts from what the one before it gave the learner.
+  if (level > node.stars + 1) throw new HttpError(409, "finish the earlier levels first");
+  return startJob({ kind: "explain", mapId, nodeId, level, dedupeKey: `level:${level}` }, (emit, signal) =>
+    runLesson(mapId, nodeId, level, emit, signal),
+  );
+}
+
+/** Write the quiz of a node whose lesson has been finished. */
+export async function startQuiz(mapId: string, nodeId: string): Promise<JobDTO> {
+  const node = await readyNode(mapId, nodeId);
+  if (node.parentId === null) throw new HttpError(400, "the root is not a node to learn");
+  if (node.stars < node.levels) throw new HttpError(409, "the quiz comes after the last level");
+  return startJob({ kind: "quiz", mapId, nodeId }, (emit, signal) => runQuiz(mapId, nodeId, emit, signal));
 }
 
 export async function startExpand(mapId: string, nodeId: string): Promise<JobDTO> {

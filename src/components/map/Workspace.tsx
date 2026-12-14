@@ -14,8 +14,8 @@ import { DetailCard, nodeRectIn, type Rect } from "@/components/panel/DetailCard
 import { NodePanel } from "@/components/panel/NodePanel";
 import { useMap } from "@/hooks/useData";
 import { api, ApiError, errorMessage, keys } from "@/lib/api";
-import type { MapDetail, MapMode } from "@/lib/contracts";
-import { hiddenDescendants, visibleEdges } from "@/lib/graph";
+import type { MapDetail } from "@/lib/contracts";
+import { hiddenDescendants, tierOf } from "@/lib/graph";
 import { sandboxOrigin } from "@/lib/sandbox";
 
 const REVEAL_STEP_MS = 250;
@@ -167,20 +167,15 @@ function WorkspaceBody({
     };
   }, []);
 
-  const progressive = map.mode === "progressive";
   const isHidden = useCallback(
     (n: { id: string; state: string }) => n.state === "hidden" || suppressed.has(n.id),
     [suppressed],
   );
 
   const visibleNodes = useMemo(() => map.nodes.filter((n) => !isHidden(n)), [map.nodes, isHidden]);
-  const edges = useMemo(
-    () => visibleEdges(map.edges, new Set(visibleNodes.map((n) => n.id))),
-    [map.edges, visibleNodes],
-  );
   const hiddenCounts = useMemo(
-    () => (progressive ? hiddenDescendants(map.nodes, isHidden) : new Map<string, number>()),
-    [progressive, map.nodes, isHidden],
+    () => hiddenDescendants(map.nodes, isHidden),
+    [map.nodes, isHidden],
   );
   const busyIds = useMemo(
     () => new Set(jobs.flatMap((j) => (j.nodeId ? [j.nodeId] : []))),
@@ -243,21 +238,6 @@ function WorkspaceBody({
     }
   };
 
-  const changeMode = async (mode: MapMode) => {
-    const hiddenBefore = map.nodes
-      .filter((n) => n.state === "hidden")
-      .sort((a, b) => a.order - b.order);
-    try {
-      const detail = await api.patchMap(map.id, { mode });
-      const now = new Map(detail.nodes.map((n) => [n.id, n.state]));
-      animateReveal(hiddenBefore.filter((n) => now.get(n.id) !== "hidden").map((n) => n.id));
-      await mutate(keys.map(map.id), detail, { revalidate: false });
-      void mutate(keys.maps);
-    } catch (err) {
-      toast.danger(errorMessage(err));
-    }
-  };
-
   const cancelGrow = () => {
     if (growTimer.current !== null) window.clearTimeout(growTimer.current);
     growTimer.current = null;
@@ -304,7 +284,7 @@ function WorkspaceBody({
       target?.closest('input,textarea,select,button,[contenteditable="true"],[role="tab"]')
     )
       return;
-    if (!progressive || map.status !== "ready" || hiddenTotal === 0) return;
+    if (map.status !== "ready" || hiddenTotal === 0) return;
     e.preventDefault();
     void revealNext();
   });
@@ -397,7 +377,6 @@ function WorkspaceBody({
       <div ref={canvasRef} className="relative h-full">
         <MapCanvas
           busyIds={busyIds}
-          edges={edges}
           hiddenCounts={hiddenCounts}
           expandedId={cardOpen ? (selected?.id ?? null) : null}
           holdView={selected !== null}
@@ -410,12 +389,10 @@ function WorkspaceBody({
             <Panel position="top-center">
               <MapToolbar
                 hiddenCount={hiddenTotal}
-                learned={map.learnedCount}
-                mode={map.mode}
                 revealing={revealing}
-                total={map.nodeCount}
+                starTotal={map.starTotal}
+                stars={map.stars}
                 onFit={() => requestView(null)}
-                onModeChange={changeMode}
                 onRevealAll={revealAll}
                 onRevealNext={revealNext}
               />
@@ -427,7 +404,7 @@ function WorkspaceBody({
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-5 px-8">
             <Spinner size="lg" />
             <div className="w-full max-w-md">
-              <ActivityLines lines={outline?.lines ?? []} />
+              <ActivityLines centered lines={outline?.lines ?? []} />
             </div>
           </div>
         )}
@@ -458,6 +435,7 @@ function WorkspaceBody({
           open={cardOpen}
           radius={fullscreen ? 0 : 20}
           rect={cardRect}
+          tier={tierOf(selected)}
           onExited={onCardExited}
         >
           <NodePanel
@@ -467,7 +445,7 @@ function WorkspaceBody({
             node={selected}
             onClose={closeCard}
             onFullscreenChange={setFullscreen}
-            onRevealed={(ids) => ids[0] && requestView(ids[0])}
+            onRevealed={animateReveal}
             onSelect={selectNode}
           />
         </DetailCard>

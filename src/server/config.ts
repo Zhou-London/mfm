@@ -2,7 +2,16 @@ import fs from "node:fs";
 import path from "node:path";
 import matter from "gray-matter";
 import { z } from "zod";
-import { EFFORTS, PROMPT_NAMES, type PromptName } from "@/lib/contracts";
+import {
+  AGENT_KINDS,
+  agyCommandOptions,
+  commandOptions,
+  DEFAULT_AGY_OPTIONS,
+  DEFAULT_OPTIONS,
+  type AgyCommandOptions,
+  type CommandOptions,
+} from "@/lib/command";
+import { PROMPT_NAMES, type PromptName } from "@/lib/contracts";
 
 const ROOT = process.cwd();
 export const CONFIG_DIR = path.join(ROOT, "config");
@@ -11,21 +20,21 @@ export const CONFIG_FILE = path.join(CONFIG_DIR, "mfm.config.json");
 export const DEFAULT_PROMPTS_DIR = path.join(CONFIG_DIR, "defaults", "prompts");
 
 const configSchema = z.object({
+  agent: z.enum(AGENT_KINDS).default("agy"),
   claude: z
     .object({
       bin: z.string().default("claude"),
-      model: z.string().default("sonnet"),
-      effort: z.string().default("medium"),
       timeoutSec: z.number().positive().default(900),
-      extraArgs: z.array(z.string()).default([]),
+      /** the user-editable flags of the `claude -p` command (see lib/command) */
+      options: z.record(z.string(), z.unknown()).default({}),
     })
     .prefault({}),
-  /** Which tool groups the model may use (see PERMISSIONS in contracts). */
-  permissions: z
+  agy: z
     .object({
-      readMaterials: z.boolean().default(true),
-      webSearch: z.boolean().default(false),
-      webFetch: z.boolean().default(false),
+      bin: z.string().default("agy"),
+      timeoutSec: z.number().positive().default(900),
+      /** the user-editable flags of the `agy` command (see lib/command) */
+      options: z.record(z.string(), z.unknown()).default({}),
     })
     .prefault({}),
   dataDir: z.string().default("data"),
@@ -38,10 +47,31 @@ export function loadConfig(): MfmConfig {
   if (fs.existsSync(CONFIG_FILE)) {
     raw = JSON.parse(fs.readFileSync(CONFIG_FILE, "utf8"));
   }
-  const cfg = configSchema.parse(raw);
-  // Test/ops hook: override the model for every call without touching the config file.
-  if (process.env.MFM_CLAUDE_MODEL) cfg.claude.model = process.env.MFM_CLAUDE_MODEL;
-  return cfg;
+  return configSchema.parse(raw);
+}
+
+/** Stored Claude command options; a missing or invalid field falls back to its default. */
+export function commandOptionsOf(cfg: MfmConfig = loadConfig()): CommandOptions {
+  const stored = cfg.claude.options;
+  const result = { ...DEFAULT_OPTIONS } as Record<string, unknown>;
+  for (const [key, schema] of Object.entries(commandOptions.shape)) {
+    if (!(key in stored)) continue;
+    const parsed = schema.safeParse(stored[key]);
+    if (parsed.success) result[key] = parsed.data;
+  }
+  return result as CommandOptions;
+}
+
+/** Stored Antigravity CLI (`agy`) command options; a missing or invalid field falls back to its default. */
+export function agyCommandOptionsOf(cfg: MfmConfig = loadConfig()): AgyCommandOptions {
+  const stored = cfg.agy.options;
+  const result = { ...DEFAULT_AGY_OPTIONS } as Record<string, unknown>;
+  for (const [key, schema] of Object.entries(agyCommandOptions.shape)) {
+    if (!(key in stored)) continue;
+    const parsed = schema.safeParse(stored[key]);
+    if (parsed.success) result[key] = parsed.data;
+  }
+  return result as AgyCommandOptions;
 }
 
 export function dataDir(): string {
@@ -60,22 +90,11 @@ export function promptFile(name: PromptName): string {
 
 const frontmatterSchema = z
   .object({
-    model: z.string().trim().min(1).optional(),
-    effort: z.enum(EFFORTS).optional(),
-    tools: z.array(z.string().trim().min(1)).optional(),
-    timeoutSec: z.number().int().min(30).max(7200).optional(),
     /** default values for template variables (overridden by caller vars) */
     vars: z.record(z.string(), z.unknown()).optional(),
   })
   .loose();
 
-export interface LoadedPrompt {
-  text: string;
-  model?: string;
-  effort?: string;
-  tools?: string[];
-  timeoutSec?: number;
-}
 
 /** Replace {{var}} placeholders in a single pass (substituted values are not re-scanned). */
 export function renderTemplate(template: string, vars: Record<string, unknown>): string {
@@ -94,17 +113,12 @@ export function parsePrompt(source: string) {
   return { fm, content: parsed.content };
 }
 
-export function loadPrompt(name: PromptName, vars: Record<string, unknown> = {}): LoadedPrompt {
+/** Render a prompt file with its front-matter `vars` as defaults. */
+export function loadPrompt(name: PromptName, vars: Record<string, unknown> = {}): string {
   const { fm, content } = parsePrompt(fs.readFileSync(promptFile(name), "utf8"));
   const defaults: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(fm.vars ?? {})) {
     defaults[k] = typeof v === "string" ? v.trimEnd() : v;
   }
-  return {
-    text: renderTemplate(content.trim(), { ...defaults, ...vars }),
-    model: fm.model,
-    effort: fm.effort,
-    tools: fm.tools,
-    timeoutSec: fm.timeoutSec,
-  };
+  return renderTemplate(content.trim(), { ...defaults, ...vars });
 }

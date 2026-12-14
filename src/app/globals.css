@@ -14,8 +14,10 @@ body {
 /* ---------- React Flow ---------- */
 
 .react-flow {
+  /* Edges are the dependencies, the point of the map: they must read clearly in both themes. */
+  --mfm-edge: color-mix(in oklab, var(--foreground) 40%, var(--background));
   --xy-background-color: transparent;
-  --xy-edge-stroke: var(--color-separator-tertiary);
+  --xy-edge-stroke: var(--mfm-edge);
   --xy-minimap-background-color: var(--surface);
   --xy-minimap-mask-background-color: color-mix(in oklab, var(--background) 70%, transparent);
   --xy-controls-button-background-color: var(--surface);
@@ -26,8 +28,16 @@ body {
   --xy-edge-label-color: var(--muted);
 }
 
-.react-flow__node {
-  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+.mfm-edge .react-flow__edge-path {
+  stroke: var(--mfm-edge);
+  stroke-width: 1.5;
+  transition: stroke 120ms ease;
+}
+
+/* The hovered node's chain back to the root: everything it builds on. */
+.mfm-edge-chain .react-flow__edge-path {
+  stroke: var(--accent);
+  stroke-width: 2;
 }
 
 .react-flow__edge-textbg {
@@ -49,6 +59,161 @@ body {
   border-radius: 12px;
   overflow: hidden;
   opacity: 0.85;
+}
+
+/* ---------- Stars, gold and rainbow nodes ---------- */
+
+:root {
+  /* An earned star, on the app's ordinary surfaces. */
+  --mfm-star: oklch(0.74 0.16 78);
+  /* A node whose every level is finished: polished gold, dark lettering. */
+  --mfm-gold-surface: linear-gradient(135deg, oklch(0.97 0.06 95) 0%, oklch(0.89 0.13 90) 45%, oklch(0.8 0.15 78) 100%);
+  --mfm-gold-border: oklch(0.7 0.15 75);
+  --mfm-gold-text: oklch(0.3 0.07 70);
+  --mfm-gold-star: oklch(0.5 0.13 65);
+  --mfm-gold-glow: oklch(0.8 0.15 80 / 0.5);
+  /* A node whose quiz is passed as well: the whole spectrum around a calm surface. */
+  --mfm-rainbow: linear-gradient(
+    115deg,
+    oklch(0.7 0.2 15),
+    oklch(0.78 0.17 65),
+    oklch(0.86 0.17 100),
+    oklch(0.78 0.17 155),
+    oklch(0.72 0.15 230),
+    oklch(0.66 0.2 290),
+    oklch(0.7 0.22 345)
+  );
+  --mfm-rainbow-surface: color-mix(in oklab, var(--surface) 94%, oklch(0.72 0.15 290));
+}
+
+.dark,
+[data-theme="dark"] {
+  --mfm-star: oklch(0.82 0.15 85);
+  --mfm-gold-surface: linear-gradient(135deg, oklch(0.5 0.1 85) 0%, oklch(0.42 0.09 80) 45%, oklch(0.34 0.07 72) 100%);
+  --mfm-gold-border: oklch(0.72 0.14 85);
+  --mfm-gold-text: oklch(0.96 0.05 95);
+  --mfm-gold-star: oklch(0.9 0.14 92);
+  --mfm-gold-glow: oklch(0.75 0.15 85 / 0.4);
+}
+
+.mfm-star {
+  color: var(--mfm-star);
+}
+
+.mfm-gold {
+  background: var(--mfm-gold-surface);
+  border-color: var(--mfm-gold-border);
+  color: var(--mfm-gold-text);
+  box-shadow:
+    inset 0 1px 0 oklch(1 0 0 / 0.45),
+    0 4px 16px -6px var(--mfm-gold-glow);
+}
+.mfm-gold .mfm-star {
+  color: var(--mfm-gold-star);
+}
+
+/* The border is the gradient itself: it shows through a transparent border, behind the surface. */
+.mfm-rainbow {
+  border-width: 2px;
+  border-color: transparent;
+  /* The thicker border comes out of the padding: the title keeps the width the layout measured. */
+  padding-left: calc(0.75rem - 1px);
+  padding-right: calc(0.75rem - 1px);
+  background:
+    linear-gradient(var(--mfm-rainbow-surface), var(--mfm-rainbow-surface)) padding-box,
+    var(--mfm-rainbow) border-box;
+}
+.mfm-rainbow-glow {
+  position: absolute;
+  inset: 2px;
+  border-radius: 12px;
+  background: var(--mfm-rainbow);
+  filter: blur(9px);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/*
+ * Reaching gold or rainbow is celebrated once, when the node is next seen: a sheen crosses it and its
+ * stars pop. After that the node is still — a map can hold dozens of them, and the edges come first.
+ */
+@keyframes mfm-sheen {
+  from {
+    transform: translateX(-120%) skewX(-20deg);
+  }
+  to {
+    transform: translateX(320%) skewX(-20deg);
+  }
+}
+/* Runs for as long as the celebration does; its end is what the node listens for, sweep or no sweep. */
+@keyframes mfm-celebration {
+  from {
+    visibility: visible;
+  }
+  to {
+    visibility: visible;
+  }
+}
+.mfm-sheen {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: inherit;
+  pointer-events: none;
+  animation: mfm-celebration 1520ms linear both;
+}
+/* Starts once the node has faded back in from under the closing card. */
+.mfm-sheen::before {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 45%;
+  background: linear-gradient(90deg, transparent, oklch(1 0 0 / 0.75), transparent);
+  animation: mfm-sheen 1100ms ease-in-out 420ms both;
+}
+
+/* The detail card of a gold or rainbow node: the same border, around the app's ordinary surface. */
+.mfm-card-gold {
+  border-color: var(--mfm-gold-border);
+  box-shadow:
+    var(--overlay-shadow, 0 0 0 transparent),
+    0 0 0 3px color-mix(in oklab, var(--mfm-gold-glow) 55%, transparent);
+}
+.mfm-card-rainbow {
+  border-width: 2px;
+  border-color: transparent;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    var(--mfm-rainbow) border-box;
+}
+/* On a plain surface a white sheen would not show: the card's is tinted with the colour of the stars. */
+.mfm-card-sheen::before {
+  width: 30%;
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--mfm-star) 28%, transparent), transparent);
+}
+
+@keyframes mfm-star-pop {
+  0%,
+  100% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(1.7) rotate(18deg);
+  }
+}
+.mfm-celebrate .mfm-star {
+  animation: mfm-star-pop 620ms cubic-bezier(0.22, 1, 0.36, 1) 420ms both;
+}
+/* A star earned in front of the learner. */
+.mfm-star-earned {
+  animation: mfm-star-pop 620ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.mfm-celebrate .mfm-star:nth-child(2) {
+  animation-delay: 520ms;
+}
+.mfm-celebrate .mfm-star:nth-child(3) {
+  animation-delay: 620ms;
 }
 
 @keyframes mfm-pop {
@@ -83,8 +248,18 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .mfm-pop,
-  .mfm-fade {
+  .mfm-fade,
+  .mfm-celebrate .mfm-star {
     animation: none;
+  }
+  .mfm-star-earned {
+    animation-duration: 1ms;
+  }
+  .mfm-sheen {
+    animation-duration: 1ms;
+  }
+  .mfm-sheen::before {
+    display: none;
   }
   .mfm-reappear {
     transition: none;
@@ -100,6 +275,10 @@ body {
 }
 .mfm-md > * + * {
   margin-top: 0.85em;
+}
+/* A text shown while it is written is rendered section by section; each section starts at a heading. */
+.mfm-md-stream > .mfm-md + .mfm-md {
+  margin-top: 1.4em;
 }
 .mfm-md h1,
 .mfm-md h2,

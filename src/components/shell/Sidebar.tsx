@@ -21,6 +21,7 @@ import {
   PanelLeftOpen,
   Pencil,
   Plus,
+  RotateCw,
   Settings,
   Trash,
 } from "lucide-react";
@@ -28,20 +29,22 @@ import NextLink from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useSWRConfig } from "swr";
+import { SettingsDialog } from "@/components/settings/SettingsDialog";
 import { CreateMapForm } from "@/components/shell/CreateMapForm";
 import { useMaps } from "@/hooks/useData";
 import { api, errorMessage, keys } from "@/lib/api";
 import type { MapSummary } from "@/lib/contracts";
 
-type DialogState = { kind: "rename" | "delete"; map: MapSummary } | null;
+type MapAction = "rename" | "regenerate" | "delete";
+type DialogState = { kind: MapAction; map: MapSummary } | null;
 
 export function Sidebar() {
   const pathname = usePathname();
-  const router = useRouter();
   const activeId = /^\/m\/([^/]+)/.exec(pathname)?.[1] ?? null;
   const { data: maps } = useMaps();
   const [collapsed, setCollapsed] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
 
   return (
@@ -62,11 +65,7 @@ export function Sidebar() {
           >
             <Plus className="size-4" />
           </IconAction>
-          <IconAction
-            label="设置"
-            variant={pathname === "/settings" ? "secondary" : "ghost"}
-            onPress={() => router.push("/settings")}
-          >
+          <IconAction label="设置" onPress={() => setSettingsOpen(true)}>
             <Settings className="size-4" />
           </IconAction>
           <IconAction
@@ -107,8 +106,14 @@ export function Sidebar() {
         </Modal.Container>
       </Modal.Backdrop>
 
+      <SettingsDialog isOpen={settingsOpen} onOpenChange={setSettingsOpen} />
+
       <RenameDialog
         map={dialog?.kind === "rename" ? dialog.map : null}
+        onClose={() => setDialog(null)}
+      />
+      <RegenerateDialog
+        map={dialog?.kind === "regenerate" ? dialog.map : null}
         onClose={() => setDialog(null)}
       />
       <DeleteDialog
@@ -157,7 +162,7 @@ function MapRow({
 }: {
   map: MapSummary;
   active: boolean;
-  onAction: (kind: "rename" | "delete") => void;
+  onAction: (kind: MapAction) => void;
 }) {
   const title = map.title || map.topic;
   return (
@@ -165,7 +170,7 @@ function MapRow({
       <NextLink
         aria-current={active ? "page" : undefined}
         className={`flex flex-col gap-1.5 rounded-xl py-2 pr-9 pl-3 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-accent ${
-          active ? "bg-default" : "hover:bg-default/60"
+          active ? "bg-surface shadow-surface" : "hover:bg-default/60"
         }`}
         href={`/m/${map.id}`}
       >
@@ -176,13 +181,13 @@ function MapRow({
           )}
           <span className="truncate">{title}</span>
         </span>
-        {map.nodeCount > 0 && (
+        {map.starTotal > 0 && (
           <ProgressBar
-            aria-label="掌握进度"
-            color="success"
-            maxValue={map.nodeCount}
+            aria-label="星星"
+            color="warning"
+            maxValue={map.starTotal}
             size="sm"
-            value={map.learnedCount}
+            value={map.stars}
           >
             <ProgressBar.Track>
               <ProgressBar.Fill />
@@ -201,10 +206,17 @@ function MapRow({
           <Ellipsis className="size-4" />
         </Button>
         <Dropdown.Popover placement="bottom end">
-          <Dropdown.Menu onAction={(key) => onAction(key as "rename" | "delete")}>
+          <Dropdown.Menu
+            disabledKeys={map.status === "generating" ? ["regenerate"] : []}
+            onAction={(key) => onAction(key as MapAction)}
+          >
             <Dropdown.Item id="rename" textValue="重命名">
               <Pencil className="size-4 shrink-0 text-muted" />
               <Label>重命名</Label>
+            </Dropdown.Item>
+            <Dropdown.Item id="regenerate" textValue="重新生成">
+              <RotateCw className="size-4 shrink-0 text-muted" />
+              <Label>重新生成</Label>
             </Dropdown.Item>
             <Dropdown.Item id="delete" textValue="删除" variant="danger">
               <Trash className="size-4 shrink-0 text-danger" />
@@ -258,6 +270,48 @@ function RenameForm({ map, onClose }: { map: MapSummary; onClose: () => void }) 
         保存
       </Button>
     </form>
+  );
+}
+
+function RegenerateDialog({ map, onClose }: { map: MapSummary | null; onClose: () => void }) {
+  const { mutate } = useSWRConfig();
+  const [pending, setPending] = useState(false);
+
+  const confirm = async () => {
+    if (!map) return;
+    setPending(true);
+    try {
+      await api.regenerate(map.id);
+      // The open workspace picks the running job up from the refreshed map.
+      await Promise.all([mutate(keys.map(map.id)), mutate(keys.maps)]);
+      onClose();
+    } catch (err) {
+      toast.danger(errorMessage(err));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <AlertDialog.Backdrop isOpen={map !== null} onOpenChange={(open) => !open && onClose()}>
+      <AlertDialog.Container size="sm">
+        <AlertDialog.Dialog>
+          <AlertDialog.Header>
+            <AlertDialog.Icon status="warning" />
+            <AlertDialog.Heading>重新生成「{map?.title || map?.topic}」？</AlertDialog.Heading>
+          </AlertDialog.Header>
+          <AlertDialog.Body>现有的节点、讲解和学习进度都会被清除。</AlertDialog.Body>
+          <AlertDialog.Footer>
+            <Button slot="close" variant="tertiary">
+              取消
+            </Button>
+            <Button isPending={pending} variant="danger" onPress={confirm}>
+              重新生成
+            </Button>
+          </AlertDialog.Footer>
+        </AlertDialog.Dialog>
+      </AlertDialog.Container>
+    </AlertDialog.Backdrop>
   );
 }
 

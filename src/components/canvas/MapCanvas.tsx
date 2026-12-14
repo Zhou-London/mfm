@@ -2,21 +2,24 @@
 
 import {
   Controls,
-  MarkerType,
   getViewportForBounds,
-  MiniMap,
+  MarkerType,
   ReactFlow,
   useReactFlow,
   type Edge,
   type NodeTypes,
 } from "@xyflow/react";
-import { useEffect, useEffectEvent, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ConceptNode, type ConceptNodeType } from "@/components/canvas/ConceptNode";
-import type { EdgeDTO, NodeDTO } from "@/lib/contracts";
-import { nodeSize } from "@/lib/graph";
-import { layoutGraph, type Positions } from "@/lib/layout";
+import type { NodeDTO } from "@/lib/contracts";
+import { isReady, nodeSize, tierOf } from "@/lib/graph";
+import { layoutTree, type Positions } from "@/lib/layout";
 
 const nodeTypes: NodeTypes = { concept: ConceptNode };
+const FIT_PADDING = { top: "76px", bottom: "48px", left: "64px", right: "64px" } as const;
+/** Below this zoom node titles stop being readable, so a map that needs less is not shrunk to fit. */
+const READABLE_ZOOM = 0.8;
+const ARROW = { type: MarkerType.ArrowClosed, width: 14, height: 14 } as const;
 
 function boundsOf(nodes: ConceptNodeType[]) {
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
@@ -37,7 +40,6 @@ export interface ViewRequest {
 
 interface Props {
   nodes: NodeDTO[];
-  edges: EdgeDTO[];
   hiddenCounts: Map<string, number>;
   busyIds: Set<string>;
   /** Node currently grown into the detail card. */
@@ -52,7 +54,6 @@ interface Props {
 
 export function MapCanvas({
   nodes,
-  edges,
   hiddenCounts,
   busyIds,
   expandedId,
@@ -78,41 +79,27 @@ export function MapCanvas({
   }, []);
   const paneWidth = pane.width;
   const paneHeight = pane.height;
-  const signature = useMemo(
-    () =>
-      nodes
-        .map((n) => `${n.id}:${n.title.length}`)
-        .sort()
-        .join("|") +
-      "#" +
-      edges
-        .map((e) => e.id)
-        .sort()
-        .join("|"),
-    [nodes, edges],
-  );
-  const [layout, setLayout] = useState<{ signature: string; positions: Positions } | null>(null);
+  // Synchronous and cheap; recomputed whenever the visible nodes change.
+  const positions = useMemo<Positions>(() => layoutTree(nodes, hiddenCounts), [nodes, hiddenCounts]);
+  const byId = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
 
-  const computeLayout = useEffectEvent(() => layoutGraph(nodes, edges));
-  useEffect(() => {
-    let cancelled = false;
-    computeLayout()
-      .then((positions) => {
-        if (!cancelled) setLayout({ signature, positions });
-      })
-      .catch((err) => console.error("layout failed", err));
-    return () => {
-      cancelled = true;
-    };
-  }, [signature]);
+  /** The hovered node and everything it builds on: its path back to the root. */
+  const chain = useMemo(() => {
+    const ids = new Set<string>();
+    for (let cur = hoveredId ? byId.get(hoveredId) : undefined; cur && !ids.has(cur.id); ) {
+      ids.add(cur.id);
+      cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+    }
+    return ids;
+  }, [byId, hoveredId]);
 
   const flowNodes = useMemo<ConceptNodeType[]>(() => {
-    if (!layout) return [];
     const result: ConceptNodeType[] = [];
     for (const n of nodes) {
-      const position = layout.positions[n.id];
+      const position = positions[n.id];
       if (!position) continue;
-      const size = nodeSize(n);
+      const size = nodeSize(n, hiddenCounts.get(n.id) ?? 0);
       result.push({
         id: n.id,
         type: "concept",
@@ -121,42 +108,44 @@ export function MapCanvas({
         height: size.height,
         data: {
           title: n.title,
-          state: n.state,
           isRoot: n.parentId === null,
-          complexity: n.complexity,
+          levels: n.levels,
+          stars: n.stars,
+          tier: tierOf(n),
+          ready: isReady(n, n.parentId ? byId.get(n.parentId) : undefined),
           hiddenCount: hiddenCounts.get(n.id) ?? 0,
           busy: busyIds.has(n.id),
           expanded: n.id === expandedId,
+          onChain: chain.has(n.id),
         },
       });
     }
     return result;
-  }, [layout, nodes, hiddenCounts, busyIds, expandedId]);
+  }, [positions, nodes, byId, hiddenCounts, busyIds, expandedId, chain]);
 
+  // One edge per node, from what it builds on. The hovered node's chain back to the root stands out.
   const flowEdges = useMemo<Edge[]>(() => {
-    const placed = new Set(flowNodes.map((n) => n.id));
-    return edges
-      .filter((e) => placed.has(e.source) && placed.has(e.target))
-      .map((e) =>
-        e.kind === "tree"
-          ? { id: e.id, source: e.source, target: e.target, type: "smoothstep" }
-          : {
-              id: e.id,
-              source: e.source,
-              target: e.target,
-              label: e.label ?? undefined,
-              labelBgPadding: [4, 2] as [number, number],
-              labelBgBorderRadius: 4,
-              style: { strokeDasharray: "5 4" },
-              markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14 },
-            },
-      );
-  }, [edges, flowNodes]);
+    const result: Edge[] = [];
+    for (const n of nodes) {
+      if (!n.parentId || !positions[n.id] || !positions[n.parentId]) continue;
+      const onChain = chain.has(n.id) && chain.has(n.parentId);
+      result.push({
+        id: n.id,
+        source: n.parentId,
+        target: n.id,
+        type: "default",
+        className: onChain ? "mfm-edge mfm-edge-chain" : "mfm-edge",
+        markerEnd: { ...ARROW, color: onChain ? "var(--accent)" : "var(--mfm-edge)" },
+        zIndex: onChain ? 1 : 0,
+      });
+    }
+    return result;
+  }, [nodes, positions, chain]);
 
-  // Pan / fit once the layout that contains the requested target is in place and nothing holds the view.
+  // Pan / fit once the requested target is placed and nothing holds the view.
   const handled = useRef(-1);
   useEffect(() => {
-    if (holdView || !paneWidth || !layout || layout.signature !== signature || handled.current === view.token) return;
+    if (holdView || !paneWidth || handled.current === view.token) return;
     const target = view.nodeId ? flowNodes.find((n) => n.id === view.nodeId) : null;
     if (view.nodeId && !target) return;
     // Nothing to fit yet (e.g. the outline just finished and the map refetch is still in flight):
@@ -174,12 +163,28 @@ export function MapCanvas({
           { duration: 450 },
         );
       } else {
-        const vp = getViewportForBounds(boundsOf(flowNodes), paneWidth, paneHeight, 0.15, 1.2, 0.2);
+        // Pixel padding (a bare number is read as px); the top leaves room for the toolbar.
+        const bounds = boundsOf(flowNodes);
+        let vp = getViewportForBounds(bounds, paneWidth, paneHeight, 0.15, 1.2, FIT_PADDING);
+        const root = flowNodes.find((n) => n.data.isRoot);
+        if (vp.zoom < READABLE_ZOOM && root) {
+          // A long roadmap: show where it starts at a readable size; the rest is a pan away.
+          const zoom = READABLE_ZOOM;
+          const rootY = root.position.y + (root.height ?? 0) / 2;
+          const fitsHeight = bounds.height * zoom <= paneHeight - 124;
+          vp = {
+            zoom,
+            x: 64 - root.position.x * zoom,
+            y: fitsHeight
+              ? 76 + (paneHeight - 124 - bounds.height * zoom) / 2 - bounds.y * zoom
+              : paneHeight / 2 - rootY * zoom,
+          };
+        }
         void flow.setViewport(vp, { duration: view.token === 0 ? 0 : 450 });
       }
     }, 40);
     return () => window.clearTimeout(timer);
-  }, [holdView, paneWidth, paneHeight, layout, signature, view, flowNodes, flow]);
+  }, [holdView, paneWidth, paneHeight, view, flowNodes, flow]);
 
   return (
     <div ref={wrapper} className="h-full w-full">
@@ -194,20 +199,12 @@ export function MapCanvas({
         nodesConnectable={false}
         nodesDraggable={false}
         onNodeClick={(_, node) => onSelect(node.id)}
+        onNodeMouseEnter={(_, node) => setHoveredId(node.id)}
+        onNodeMouseLeave={() => setHoveredId(null)}
         onPaneClick={onPaneClick}
       >
-        <Controls position="bottom-left" showInteractive={false} />
-        <MiniMap
-          pannable
-          zoomable
-          nodeBorderRadius={6}
-          nodeColor={(n) =>
-            (n.data as ConceptNodeType["data"]).state === "learned"
-              ? "var(--success)"
-              : "var(--color-separator-tertiary)"
-          }
-          position="bottom-right"
-        />
+        {/* Fit lives in the toolbar: it knows how much room the toolbar itself takes. */}
+        <Controls position="bottom-left" showFitView={false} showInteractive={false} />
         {children}
       </ReactFlow>
     </div>
